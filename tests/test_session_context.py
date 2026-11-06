@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import venv
 
 from fist_kb.api import KnowledgeBase
 from fist_kb.session_context import OUTPUT_LIMIT
@@ -174,16 +175,22 @@ class SessionContextTests(unittest.TestCase):
             declared = data.get("extensions", {}).get("com.openai", {}).get("hooks", data.get("hooks"))
             self.assertEqual(declared, "./hooks/codex-hooks.json", manifest)
 
-    @unittest.skipUnless(os.name == "posix" and shutil.which("pwsh"), "needs PowerShell 7 (pwsh) on a POSIX host")
+    @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell 7 (pwsh)")
     def test_powershell_hook_reads_only_the_runtime_the_launcher_prepared(self):
         runtime = self.area / "runtime"
         runtime.mkdir()
         fake_bin = self.area / "bin"
         fake_bin.mkdir()
         record = self.area / "uv-environment.txt"
-        uv = fake_bin / "uv"
-        uv.write_text('#!/bin/sh\nprintf "%s" "$UV_PROJECT_ENVIRONMENT" > "$FIST_KB_TEST_UV_RECORD"\n', encoding="utf-8")
-        uv.chmod(0o755)
+        if os.name == "nt":
+            uv = fake_bin / "uv.cmd"
+            uv.write_text(f'@"{sys.executable}" -B -c "import os; from pathlib import Path; '
+                          'Path(os.environ[\'FIST_KB_TEST_UV_RECORD\']).write_text('
+                          'os.environ[\'UV_PROJECT_ENVIRONMENT\'], encoding=\'utf-8\')"\n', encoding="utf-8")
+        else:
+            uv = fake_bin / "uv"
+            uv.write_text('#!/bin/sh\nprintf "%s" "$UV_PROJECT_ENVIRONMENT" > "$FIST_KB_TEST_UV_RECORD"\n', encoding="utf-8")
+            uv.chmod(0o755)
         env = {**self.env, "PATH": f"{fake_bin}{os.pathsep}{self.env['PATH']}",
                "FIST_KB_RUNTIME_DIR": str(runtime), "FIST_KB_TEST_UV_RECORD": str(record)}
 
@@ -199,9 +206,12 @@ class SessionContextTests(unittest.TestCase):
         self.assertEqual(launched.returncode, 0, launched.stderr)
         # The scripts name the Windows layout; PowerShell on POSIX reads its backslashes as separators.
         python = Path(record.read_text(encoding="utf-8").replace("\\", "/")) / "Scripts" / "python.exe"
-        python.parent.mkdir(parents=True)
-        python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
-        python.chmod(0o755)
+        if os.name == "nt":
+            venv.EnvBuilder(with_pip=False).create(python.parent.parent)
+        else:
+            python.parent.mkdir(parents=True)
+            python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+            python.chmod(0o755)
         loaded = script("session-context.ps1", self.project)
         self.assertEqual(loaded.returncode, 0, loaded.stderr)
         self.assertEqual(self.shown_core(loaded.stdout), self.core())

@@ -336,7 +336,8 @@ def log_parts(state: store.State, rid: str, selector: Any) -> list[dict[str, Any
         chosen = [entry for entry in entries if selector.get("from", 1) <= entry["n"] <= selector.get("to", entry["n"])]
     else:
         chosen = entries[-selector:] if selector else []
-    return [{"id": rid, "log": entry["n"], "at": entry["at"], "by": entry.get("by"), "text": entry["text"]}
+    return [{"id": rid, "log": entry["n"], "at": entry["at"], "by": entry.get("by"), "text": entry["text"],
+             **({"origin": entry["origin"]} if "origin" in entry else {})}
             for entry in chosen]
 
 
@@ -366,6 +367,8 @@ def split_part(part: dict[str, Any], capacity: int) -> list[dict[str, Any]]:
                 pieces.extend(split_part({"id": part["id"], "field": key, "value": value}, capacity))
         return pieces
     label = {key: part[key] for key in ("id", "field", "log", "history") if key in part}
+    if "log" in part and "origin" in part:
+        return chunk_text(label, json.dumps(part, ensure_ascii=False), "json", capacity)
     text_key = next((key for key in ("text", "value") if isinstance(part.get(key), str)), None)
     text = part[text_key] if text_key else json.dumps(part, ensure_ascii=False)
     return chunk_text(label, text, "text" if text_key else "json", capacity)

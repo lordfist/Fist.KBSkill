@@ -279,11 +279,11 @@ class RevisionSafetyTest(unittest.TestCase):
         other = kb.write({"changes": [{"log": {"id": "FACT-0002", "text": "intervening"}}]})
         self.assertEqual(other["outcome"], "committed")
         self.assertEqual(kb.read({"continue": page["continue"]})["error"]["code"], "revision_changed")
-        self.assertEqual(kb.write({"confirm": preview["preview_id"]})["error"]["code"], "preview_unknown")
+        self.assertEqual(kb.write({"confirm": preview["preview_id"]})["error"]["code"], "preview_stale")
         preview = kb.write({"changes": [{"log": {"id": "FACT-0001", "text": "previewed"}}], "preview": True})
         confirmed = kb.write({"confirm": preview["preview_id"]})
         self.assertEqual((confirmed["outcome"], confirmed["revision"]), ("committed", preview["would_be_revision"]))
-        self.assertEqual(kb.write({"confirm": preview["preview_id"]})["error"]["code"], "preview_unknown")
+        self.assertEqual(kb.write({"confirm": preview["preview_id"]})["error"]["code"], "preview_stale")
 
 
 class CrashOutcomeTest(unittest.TestCase):
@@ -666,6 +666,118 @@ class GuestTest(unittest.TestCase):
         changed = changed_package(self, kb)
         self.assertEqual(self.guest(kb, "info", env=changed)["result"]["error"]["code"], "reader_dependency_changed")
         self.assertEqual(sorted(str(path) for path in kb.kb.rglob("*")), listing)
+
+
+class DiagnosticRegressionTests(unittest.TestCase):
+    def test_log_origin_paging_retains_metadata(self):
+        kb = KB(self)
+        kb.write({"changes": [new("task", "Task", "Synthetic", ref="t"),
+                              {"core": {"current_task": "$t"}}]})
+        origins = [{"type": "peer_message", "by": "Source author", "reason": "source"},
+                   {"type": "observation", "reason": "r" * 2000}]
+        texts = ["long log " + "x" * 1000, "Short text with a large origin"]
+        for text, origin in zip(texts, origins):
+            self.assertEqual(kb.write({"changes": [{"log": {"id": "TASK-0001", "text": text,
+                                                              "origin": origin}}]})["outcome"], "committed")
+        before = kb.state_bytes()
+
+        def check(parts):
+            for number, (text, origin) in enumerate(zip(texts, origins), 1):
+                rows = [row for row in parts if row.get("log") == number]
+                self.assertGreater(len(rows), 1, "The regression must force fragmentation")
+                self.assertTrue(all("json" in row for row in rows), "All log metadata must survive chunks")
+                whole = json.loads("".join(row["json"] for row in rows))
+                self.assertEqual((whole["text"], whole["origin"], whole["by"]), (text, origin, "test"))
+                self.assertIn("at", whole)
+
+        check(kb.all_parts({"ids": ["TASK-0001"], "log": "all", "budget": 600}))
+        check(kb.all_parts({"budget": 600}))
+        request = {"ids": ["TASK-0001"], "log": "all", "budget": 600}
+        guest_parts = []
+        while True:
+            result = kb.cli("guest", "read", json.dumps(request))
+            self.assertTrue(result["ok"], result)
+            guest_parts.extend(result["result"]["results"])
+            if result["result"]["complete"]:
+                break
+            request = {"continue": result["result"]["continue"]}
+        check(guest_parts)
+        self.assertEqual(kb.state_bytes(), before)
+        kb.write({"changes": [{"log": {"id": "TASK-0001", "text": "z" * 1000}}]})
+        legacy = [row for row in kb.all_parts({"ids": ["TASK-0001"], "log": {"from": 3, "to": 3}, "budget": 600})
+                  if row.get("log") == 3]
+        self.assertGreater(len(legacy), 1)
+        self.assertEqual("".join(row["text"] for row in legacy), "z" * 1000)
+        self.assertTrue(all("json" not in row and "origin" not in row for row in legacy))
+
+    def test_log_origin_returned(self):
+        kb = KB(self)
+        kb.write({"changes": [new("task", "Task", "Synthetic task", ref="t"),
+                              {"core": {"current_task": "$t"}}]})
+        origin = {"type": "peer_message", "by": "Source author", "at": "2026-01-01",
+                  "channel": "Example source", "reason": "Original report, not the recorder"}
+        result = kb.write({"changes": [{"log": {"id": "TASK-0001", "text": "Finding", "origin": origin}}]})
+        journal = [json.loads(line) for line in (kb.kb / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(any(row.get("origin") == origin for row in journal))
+        self.assertEqual(result["changes"][0].get("origin"), origin)
+        before = kb.state_bytes()
+        for request in ({"ids": ["TASK-0001"], "log": "all"}, {},
+                        {"ids": ["TASK-0001"], "log": {"from": 1, "to": 1}, "budget": 600}):
+            rows = kb.all_parts(request)
+            self.assertEqual(next(row for row in rows if row.get("log") == 1).get("origin"), origin)
+        guest = kb.cli("guest", "read", json.dumps({"ids": ["TASK-0001"], "log": "all"}))
+        self.assertTrue(guest["ok"], guest)
+        self.assertEqual(next(row for row in guest["result"]["results"] if row.get("log") == 1).get("origin"), origin)
+        self.assertEqual(kb.state_bytes(), before)
+        plain = kb.write({"changes": [{"log": {"id": "TASK-0001", "text": "No supplied origin"}}]})
+        self.assertNotIn("origin", plain["changes"][0])
+        self.assertNotIn("origin", next(row for row in kb.all_parts({"ids": ["TASK-0001"], "log": "all"}) if row.get("log") == 2))
+
+    def test_stale_preview_diagnostic_and_reconfirmation(self):
+        kb = KB(self)
+        kb.write({"changes": [new("observed_fact", "Fact", "Synthetic")]})
+        preview = kb.write({"changes": [{"log": {"id": "FACT-0001", "text": "Previewed"}}], "preview": True})
+        self.assertEqual(preview["outcome"], "preview")
+        kb.write({"changes": [{"log": {"id": "FACT-0001", "text": "Another write"}}]})
+        self.assertFalse(list((kb.kb / ".pending").glob("P*.json")))
+        before = kb.state_bytes()
+        stale = kb.write({"confirm": preview["preview_id"]})
+        self.assertEqual((stale["outcome"], stale["error"]["code"]), ("not_written", "preview_stale"))
+        self.assertIn(str(preview["base_revision"]), stale["error"]["message"])
+        self.assertIn(str(kb.seen), stale["error"]["message"])
+        self.assertIn("ID", stale["error"]["message"])
+        for bad in ("not-a-preview", "../outside", "P\u0662-0000000000000000", f"P{kb.seen}-0000000000000000", f"P{kb.seen+1}-0000000000000000"):
+            self.assertEqual(kb.write({"confirm": bad})["error"]["code"], "preview_unknown")
+        # A fabricated digest on an old revision is also obsolete, but must not be represented as an issued preview.
+        fabricated = kb.write({"confirm": f"P{preview['base_revision']}-0000000000000000"})
+        self.assertEqual(fabricated["error"]["code"], "preview_stale")
+        self.assertIn("ID", fabricated["error"]["message"])
+        self.assertEqual(kb.state_bytes(), before)
+        fresh = kb.write({"changes": [{"log": {"id": "FACT-0001", "text": "Fresh"}}], "preview": True})
+        self.assertEqual(kb.write({"confirm": fresh["preview_id"]})["outcome"], "committed")
+        committed = kb.state_bytes()
+        consumed = kb.write({"confirm": fresh["preview_id"]})
+        self.assertEqual(consumed["error"]["code"], "preview_stale")
+        self.assertEqual(consumed["next"], consumed["error"]["hint"])
+        self.assertIn("prior confirmation's outcome", consumed["next"])
+        self.assertEqual(kb.state_bytes(), committed)
+
+    def test_request_id_conflict_advice_and_replay(self):
+        kb = KB(self)
+        request = {"changes": [new("observed_fact", "First", "One")], "request_id": "same-id"}
+        first = kb.write(request)
+        before = kb.state_bytes()
+        different = {**request, "changes": [new("observed_fact", "Second", "Two")]}
+        conflict = kb.write(different)
+        self.assertEqual((conflict["outcome"], conflict["error"]["code"]), ("not_written", "request_id_conflict"))
+        self.assertEqual(conflict["next"], conflict["error"]["hint"])
+        self.assertIn("new request_id", conflict["next"])
+        self.assertEqual(kb.state_bytes(), before)
+        again = kb.write(request)
+        self.assertTrue(again["repeated"])
+        self.assertEqual(again["revision"], first["revision"])
+        self.assertEqual(kb.state_bytes(), before)
+        self.assertEqual(kb.write({**different, "request_id": "new-id"})["outcome"], "committed")
 
 
 class ContractTest(unittest.TestCase):

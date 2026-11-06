@@ -29,7 +29,7 @@ DIFF_CONTEXT = 80
 MAX_CHANGES = 200
 NOTE_LIMIT = 1000
 REF_RE = re.compile(r"^\$[A-Za-z][A-Za-z0-9_]{0,30}$")
-PREVIEW_RE = re.compile(r"^P\d+-[0-9A-F]{16}$")
+PREVIEW_RE = re.compile(r"^P[0-9]+-[0-9A-F]{16}$")
 CORE_TARGET = {"current_task": "current_task", "pin": "pinned", "unpin": "pinned", "route": "routes",
                "remove_route": "routes", "purpose": "purpose", "owner": "owner", "guest_reads": "guest_reads"}
 DEFAULT_ORIGIN = {"owner_decision": "owner_message", "source_claim": "source", "inference": "inference"}
@@ -55,6 +55,8 @@ def failure(progress: dict[str, Any], error: dict[str, Any]) -> dict[str, Any]:
                      "kb_read({}) and report.",
         "committed": "The write is committed and verified; only reporting failed.",
     }[outcome]
+    if outcome == "not_written" and error.get("code") in {"request_id_conflict", "preview_stale"}:
+        advice = error["hint"]
     result = {"ok": outcome == "committed", "outcome": outcome, "error": error, "next": advice}
     if outcome != "not_written":
         result["detail"] = {"write_outcome": store.write_outcome(progress, stage)}
@@ -179,8 +181,19 @@ def confirm_preview(state: store.State, request: dict[str, Any], actor: str, pro
     if extra:
         raise KBError("request_invalid", f"confirm takes no other keys: {', '.join(extra)}",
                       "Send only {\"confirm\": PREVIEW_ID}; the previewed changes are stored.")
-    path = store.PENDING_DIR / f"{preview_id}.json" if isinstance(preview_id, str) and PREVIEW_RE.fullmatch(preview_id) else None
+    valid_id = isinstance(preview_id, str) and PREVIEW_RE.fullmatch(preview_id)
+    path = store.PENDING_DIR / f"{preview_id}.json" if valid_id else None
     if path is None or not path.exists():
+        if valid_id:
+            # The ID retains its base revision after commit removes the pending file.
+            # Compare decimal text without converting an untrusted, potentially huge integer.
+            named_revision = preview_id[1:].split("-", 1)[0].lstrip("0") or "0"
+            current_revision = str(state.revision)
+            if (len(named_revision), named_revision) < (len(current_revision), current_revision):
+                raise KBError("preview_stale", f"the preview ID names revision {named_revision}; "
+                              f"the KB is now at revision {state.revision}",
+                              "This confirmation attempt wrote nothing. Check the prior confirmation's outcome "
+                              "with kb_read({\"request\": ID}) or kb_read({}) before deciding whether to create a new preview.")
         raise KBError("preview_unknown", "no such preview", "Preview again; previews end when the KB changes.")
     pending = store.read_json_file(path)
     if pending["base_revision"] != state.revision:
@@ -445,7 +458,7 @@ class Builder:
         number = self.entry("log", row["id"], text=text, **extra)
         self.touched.add(row["id"])
         self.ops.append({"op": "log", "id": row["id"]})
-        self.echo.append({"op": "log", "id": row["id"], "entry": number, "stored": echo_value(text, None)})
+        self.echo.append({"op": "log", "id": row["id"], "entry": number, "stored": echo_value(text, None), **extra})
 
     def op_add(self, body: dict[str, Any], index: int, remove: bool = False) -> None:
         verb = "remove" if remove else "add"

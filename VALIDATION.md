@@ -1,5 +1,19 @@
 # Verification
 
+## 0.4.1 - 2026-11-06
+
+Verified on Windows with Python 3.12.15. The production launcher and hook commands ran under Windows PowerShell; the hook regression also ran under PowerShell 7.
+
+- All 79 source tests passed, with zero failures and zero skips. This includes the four new diagnostic regressions: supplied log origin in echoes and reads; complete origin-bearing logs reconstructed across small pages; stale-preview revisions and safe reconfirmation advice; and consistent request-ID conflict advice with unchanged idempotent replay.
+- The Windows hook regression now uses a Windows command stub and a disposable Python environment. Its assertions are unchanged. The former POSIX-only skip no longer excludes Windows.
+- Fresh local-marketplace installations in separate disposable profiles passed with Claude Code 2.1.317 and Codex CLI 0.167.0-alpha.3.2. Both list version 0.4.1; the plugin has two skills, one SessionStart hook and one MCP server. Claude validation retains the existing advisory warnings about the marketplace description and icon.
+- Each installed copy's declared Windows launcher prepared its own runtime. MCP initialization, discovery of all four tools, explicit-folder setup, a write and an orientation read passed. `verify_runtime` checked all 20 packaged files against the new manifest.
+- Both declared Windows hook commands were quiet before runtime preparation. After setup, each returned the expected complete KB core; the KB's file hashes stayed unchanged. The startup, resume, clear and compact matchers are covered by the source tests.
+- The wheel installed into a fresh environment and passed initialization, a write returning supplied log origin, guest reading of that origin and `admin verify-tools`.
+- All release source files and every uncompressed ZIP/wheel entry were inspected for private content. Archive paths, entry types and expansion sizes were checked. The package layout and plugin identities are preserved.
+
+**Qualification limit:** local candidate installation was tested, not acquisition of a published 0.4.1 release from GitHub. No model request, interactive folder-picker action, host trust-panel interaction or actual chat compaction was performed. Running the declared hook commands and checking their matchers does not establish host-triggered injection in every client version.
+
 ## 0.4.0 v08 engine - 2026-10-30
 
 Run on Linux only (Python 3.13.16, locked dependencies; the lockfile was updated with uv 0.13.5 and changed only the package version).

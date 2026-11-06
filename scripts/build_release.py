@@ -25,7 +25,7 @@ def refresh_manifest(root: Path = ROOT) -> dict:
              and (p.suffix == ".py" or p.name == "kb_schema.json")]
     manifest = {"format": 1, "package": "fist-kb", "version": version,
                 "files": {p.relative_to(package).as_posix(): identity(p) for p in sorted(files)}}
-    (package / "_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (package / "_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
     return manifest
 
 def plugin_files(root: Path = ROOT) -> list[Path]:
@@ -81,7 +81,7 @@ def main() -> int:
         for path in output.iterdir():
             shutil.copyfile(path, dist / path.name)
         old_manifest.write_text(json.dumps({"format": 2, "name": "Fist KB", "version": manifest["version"],
-            "runtime_bundled": False, "files": files}, indent=2) + "\n", encoding="utf-8")
+            "runtime_bundled": False, "files": files}, indent=2) + "\n", encoding="utf-8", newline="\n")
     print(json.dumps({"ok": True, "version": manifest["version"], "outputs": len(files), "published": False}))
     return 0
 

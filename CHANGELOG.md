@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+- Return a log entry's supplied origin in write echoes and reads, including oversized log entries split across pages.
+- Report the revision named by a stale preview ID and explain how to check an uncertain earlier confirmation.
+- Keep request-ID conflict advice consistent while preserving idempotent replay and write-outcome handling.
+
 ## 0.4.0
 
 - Replace the KB engine with the Seed KB v08 engine. Each record kind has a closed field set with size limits, every record has a dated log and an automatic history of replaced values, `task` records hold the current step, next action and stop, and routes are formed by record topics. **Not backward compatible:** a 0.3.x KB is read only after a one-time migration.

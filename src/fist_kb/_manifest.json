@@ -1,11 +1,11 @@
 {
   "format": 1,
   "package": "fist-kb",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "files": {
     "__init__.py": {
       "bytes": 84,
-      "sha256": "8AF87FC9D0A38B720C023B716178A5433195FFD1C2C0C269DF7085BBB604767F"
+      "sha256": "CE333D291DE4F82DC620989395668CA99A6F182DB5BFEA125F0FDF8B53314C25"
     },
     "__main__.py": {
       "bytes": 49,
@@ -28,8 +28,8 @@
       "sha256": "1B253DAF2BF312A221AAFE8B0793C1765294DA8DD797A6A968CDD26392A7E35C"
     },
     "_engine/kb_read.py": {
-      "bytes": 27203,
-      "sha256": "EAC77D72B0AA480CCF1D64115F91756AD0EC86883FDCF7E8C227408855E37C73"
+      "bytes": 27410,
+      "sha256": "6868C65719E5F18A9A830C2350A7C57C361BDA40F9C4BF694DE48FD3B5283FC8"
     },
     "_engine/kb_schema.json": {
       "bytes": 3830,
@@ -40,8 +40,8 @@
       "sha256": "891C1384A333B810A90F38D3338BB6B6D3BFD1B4B5E8B8A56DE15B187CEAABC1"
     },
     "_engine/kb_write.py": {
-      "bytes": 47069,
-      "sha256": "2DC1911783F385C19D4A6B294631A101A5990DA28A4AF8E35F4D53F0F16E7DDF"
+      "bytes": 48083,
+      "sha256": "6873B626E70AB1BED65C56D7A93C9830F0F450AB9E27ACD7863238C21E324709"
     },
     "_engine/prepare.py": {
       "bytes": 52638,

@@ -64,5 +64,16 @@
       "bytes": 9593,
       "sha256": "F28A978692C8F683FC260321A8A20AEE99C76205F9478F5AE601A0A3BD333768"
     }
+  ],
+  "patch_releases": [
+    {
+      "version": "0.4.1",
+      "changes": [
+        "Return supplied log provenance in echoes and paged reads.",
+        "Explain stale preview revisions without inferring an earlier confirmation outcome.",
+        "Keep request-ID conflict advice consistent."
+      ],
+      "state_format_changed": false
+    }
   ]
 }

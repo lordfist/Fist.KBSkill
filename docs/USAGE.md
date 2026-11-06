@@ -195,6 +195,12 @@ The old statement goes to history automatically (`kb_read({"ids": ["FACT-0001"],
 
 A route needs no definition to exist: records carrying a topic form it. Core only adds the description and the `lead` order. `{"core": {"pin": ["DEC-0001"]}}` keeps a record in every orientation; pins are at most 12.
 
+## Log provenance and preview diagnostics
+
+A supplied log `origin` is returned unchanged in its write echo and log reads, including the orientation tail and guest reads. Oversized logs with origin use numbered `json` chunks: concatenate and parse them to reconstruct the complete log object. Absent provenance is not invented.
+
+A missing preview ID that names an older revision is reported as stale. This describes the supplied revision, not proof that its digest was issued or that an earlier confirmation failed. If the earlier outcome is unknown, check the request ID or current state before deciding whether to create another preview. A request-ID conflict needs a new ID only when a different write is intended.
+
 ## Outcomes and recovery
 
 Every write is one commit. It stages every changed file on the same volume, checks that the KB did not change in between, replaces the state files and then `core.json` last, reloads and validates.
