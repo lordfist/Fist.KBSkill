@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Run the plugin on Windows, macOS and Linux. `scripts/launch.py` replaces `launch.ps1` and `session-context.ps1`; both clients start it through `uv run`, so uv on PATH is now a prerequisite instead of being downloaded by the launcher. The private runtime (Python 3.12.15 and locked dependencies) moves to the platform's per-user data folder; on Windows it stays in `%LOCALAPPDATA%\FistKB\runtime`. The session-start hook still only reads and never downloads.
+- The Codex session-start hook now runs on every platform instead of being a no-op outside Windows.
+- The setup folder picker uses tkinter in a child process instead of a PowerShell WinForms dialog. Without a desktop session or tkinter it asks for the folder in chat.
+
 ## 0.4.1
 
 - Return a log entry's supplied origin in write echoes and reads, including oversized log entries split across pages.

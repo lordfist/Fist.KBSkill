@@ -164,19 +164,34 @@ class SessionContextTests(unittest.TestCase):
                 self.assertRegex(source, f"^(?:{matcher})$")
             self.assertNotRegex("fork", f"^(?:{matcher})$")
         _, claude = session_start("hooks/hooks.json")
-        self.assertEqual((claude["command"], claude["args"][-1]),
-                         ("powershell.exe", "${CLAUDE_PLUGIN_ROOT}/scripts/session-context.ps1"))
+        self.assertEqual(claude["command"], "uv")
+        self.assertIn("--offline", claude["args"], "The hook must never download")
+        self.assertEqual(claude["args"][-2:], ["${CLAUDE_PLUGIN_ROOT}/scripts/launch.py", "session-context"])
         _, codex = session_start("hooks/codex-hooks.json")
-        # Codex does not document the Windows shell for hook commands; keep shell syntax out of it.
-        self.assertNotRegex(codex["commandWindows"], r"[$%`]")
-        self.assertIn("'scripts\\session-context.ps1'", codex["commandWindows"])
+        # Codex does not document the shell for hook commands; keep shell variable syntax out of it.
+        self.assertNotRegex(codex["command"], r"[$%`]")
+        self.assertNotIn("commandWindows", codex)
+        self.assertIn("--offline", codex["command"])
+        self.assertIn("'scripts', 'launch.py'", codex["command"])
         for manifest in ("plugin.json", ".codex-plugin/plugin.json"):
             data = json.loads((REPOSITORY / manifest).read_text(encoding="utf-8"))
             declared = data.get("extensions", {}).get("com.openai", {}).get("hooks", data.get("hooks"))
             self.assertEqual(declared, "./hooks/codex-hooks.json", manifest)
 
-    @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell 7 (pwsh)")
-    def test_powershell_hook_reads_only_the_runtime_the_launcher_prepared(self):
+    def test_plugin_entries_start_the_python_launcher_through_uv_without_powershell(self):
+        claude = json.loads((REPOSITORY / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+        codex = json.loads((REPOSITORY / "mcp.json").read_text(encoding="utf-8"))
+        for server, root in ((claude["mcpServers"]["fist-kb"], "${CLAUDE_PLUGIN_ROOT}"),
+                             (codex["mcpServers"]["fist-kb"], "${PLUGIN_ROOT}")):
+            self.assertEqual(server["command"], "uv")
+            self.assertEqual(server["args"][-2:], [f"{root}/scripts/launch.py", "mcp"])
+        for path in (".claude-plugin/plugin.json", "mcp.json", "hooks/hooks.json", "hooks/codex-hooks.json"):
+            text = (REPOSITORY / path).read_text(encoding="utf-8").lower()
+            self.assertNotIn("powershell.exe", text, path)
+            self.assertNotIn(".ps1", text, path)
+        self.assertEqual(sorted(p.name for p in (REPOSITORY / "scripts").iterdir() if p.suffix == ".ps1"), [])
+
+    def test_launcher_hook_reads_only_the_runtime_the_launcher_prepared(self):
         runtime = self.area / "runtime"
         runtime.mkdir()
         fake_bin = self.area / "bin"
@@ -194,27 +209,43 @@ class SessionContextTests(unittest.TestCase):
         env = {**self.env, "PATH": f"{fake_bin}{os.pathsep}{self.env['PATH']}",
                "FIST_KB_RUNTIME_DIR": str(runtime), "FIST_KB_TEST_UV_RECORD": str(record)}
 
-        def script(name, cwd):
-            return subprocess.run([shutil.which("pwsh"), "-NoLogo", "-NoProfile", "-NonInteractive", "-File",
-                                   str(REPOSITORY / "scripts" / name)], cwd=cwd, env=env,
-                                  capture_output=True, encoding="utf-8", timeout=120)
+        def launch(mode, cwd):
+            return subprocess.run([sys.executable, "-X", "utf8", "-B", str(REPOSITORY / "scripts" / "launch.py"), mode],
+                                  cwd=cwd, env=env, capture_output=True, encoding="utf-8", timeout=120)
 
-        quiet = script("session-context.ps1", self.project)
+        quiet = launch("session-context", self.project)
         self.assertEqual((quiet.returncode, quiet.stdout), (0, ""), quiet.stderr)
         self.assertEqual(list(runtime.iterdir()), [], "The hook must not prepare a runtime")
-        launched = script("launch.ps1", self.elsewhere)
+        launched = launch("mcp", self.elsewhere)
         self.assertEqual(launched.returncode, 0, launched.stderr)
-        # The scripts name the Windows layout; PowerShell on POSIX reads its backslashes as separators.
-        python = Path(record.read_text(encoding="utf-8").replace("\\", "/")) / "Scripts" / "python.exe"
+        environment = Path(record.read_text(encoding="utf-8"))
+        self.assertTrue(environment.is_relative_to(runtime / "envs"), environment)
+        python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         if os.name == "nt":
-            venv.EnvBuilder(with_pip=False).create(python.parent.parent)
+            venv.EnvBuilder(with_pip=False).create(environment)
         else:
             python.parent.mkdir(parents=True)
             python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
             python.chmod(0o755)
-        loaded = script("session-context.ps1", self.project)
+        loaded = launch("session-context", self.project)
         self.assertEqual(loaded.returncode, 0, loaded.stderr)
         self.assertEqual(self.shown_core(loaded.stdout), self.core())
+
+    @unittest.skipUnless(shutil.which("uv"), "needs uv")
+    def test_hook_commands_as_written_stay_quiet_before_the_runtime_exists(self):
+        runtime = self.area / "runtime"
+        env = {**self.env, "FIST_KB_RUNTIME_DIR": str(runtime), "CLAUDE_PLUGIN_ROOT": str(REPOSITORY),
+               "PLUGIN_ROOT": str(REPOSITORY), "CLAUDE_PROJECT_DIR": str(self.project)}
+        (group,) = json.loads((REPOSITORY / "hooks/hooks.json").read_text(encoding="utf-8"))["hooks"]["SessionStart"]
+        args = [arg.replace("${CLAUDE_PLUGIN_ROOT}", str(REPOSITORY)) for arg in group["hooks"][0]["args"]]
+        claude = subprocess.run([shutil.which("uv"), *args], cwd=self.project, env=env,
+                                capture_output=True, encoding="utf-8", timeout=120)
+        self.assertEqual((claude.returncode, claude.stdout), (0, ""), claude.stderr)
+        (group,) = json.loads((REPOSITORY / "hooks/codex-hooks.json").read_text(encoding="utf-8"))["hooks"]["SessionStart"]
+        codex = subprocess.run(group["hooks"][0]["command"], shell=True, cwd=self.project, env=env,
+                               capture_output=True, encoding="utf-8", timeout=120)
+        self.assertEqual((codex.returncode, codex.stdout), (0, ""), codex.stderr)
+        self.assertFalse(runtime.exists(), "The hook must not prepare a runtime")
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@ def create_server(root: str | Path | None = None) -> FastMCP:
         "Service readiness is not workflow activation or permission. During onboarding/update/recovery call "
         "kb_status(verify_runtime=true); verification checks package bytes, not authority. In project mode "
         "supply the current absolute project directory on every call; use kb_setup for an authorized selection "
-        "or a one-time migration of a 0.3.x KB. Warn before opening its Windows picker. Fixed --kb servers "
+        "or a one-time migration of a 0.3.x KB. Warn before opening its folder picker. Fixed --kb servers "
         "require project to be omitted; their status always refers to that fixed KB and setup is unavailable. "
         "Use the orientation from the session-start hook, or kb_read({}) after context loss. Read with kb_read "
         "at task start, on topic changes and before knowledge-dependent decisions, not for every message; "
@@ -97,7 +97,7 @@ def create_server(root: str | Path | None = None) -> FastMCP:
     @server.tool(annotations=write, structured_output=False)
     async def kb_setup(project: str, mode: str, folder: str | None = None, replace: bool = False,
                        allow_separate_store: bool = False, by: str | None = None) -> CallToolResult:
-        """Project mode only: mode 'existing', 'create' or 'migrate'. Omit folder for a Windows picker (tell user first).
+        """Project mode only: mode 'existing', 'create' or 'migrate'. Omit folder for a desktop folder picker (tell user first).
 
         Saves the choice for this exact project. replace=true changes an existing selection only when requested.
         allow_separate_store=true explicitly accepts KB.parent as the evidence boundary when it differs from this

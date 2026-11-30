@@ -89,29 +89,43 @@ def status(project: str | Path) -> dict[str, Any]:
             "workflow_activation": "requires_operating_skill", **storage_scope(base, root)}
 
 
+# Runs in a child process: a GUI dialog stays off the MCP server's event loop and threads,
+# which macOS in particular requires, and a missing display cannot disturb the server.
+PICKER = """
+import os, sys
+try:
+    import tkinter
+    from tkinter import filedialog
+    window = tkinter.Tk()
+except Exception:
+    sys.exit(3)
+window.withdraw()
+try:
+    window.attributes("-topmost", True)
+except tkinter.TclError:
+    pass
+chosen = filedialog.askdirectory(parent=window, title=os.environ.get("FIST_KB_PICKER_TITLE", ""), mustexist=True)
+window.destroy()
+sys.stdout.write(chosen if isinstance(chosen, str) else "")
+"""
+NO_PICKER = 3
+
+
 def choose_directory(title: str) -> str | None:
-    """Open a Windows folder picker only when the caller requests setup.
+    """Open a desktop folder picker (tkinter) only when the caller requests setup.
 
     No shell interpolation of user text; title travels through the environment.
-    Cancellation returns None and does not create a KB or selection file.
+    Cancellation returns None and does not create a KB or selection file. Without a
+    desktop session or tkinter, the folder must be supplied in chat instead.
     """
-    if os.name != "nt":
-        raise ValueError("This host has no Windows folder picker. Supply the folder in chat to kb_setup.")
-    script = """
-Add-Type -AssemblyName System.Windows.Forms
-$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-$dialog.Description = $env:FIST_KB_PICKER_TITLE
-$dialog.ShowNewFolderButton = $true
-try {
-    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-        [Console]::Write($dialog.SelectedPath)
-    }
-} finally { $dialog.Dispose() }
-"""
-    result = subprocess.run(["powershell.exe", "-NoProfile", "-STA", "-WindowStyle", "Hidden",
-                             "-Command", script], env={**os.environ, "FIST_KB_PICKER_TITLE": title},
-                            capture_output=True, encoding="utf-8", check=True)
+    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    result = subprocess.run([sys.executable, "-X", "utf8", "-B", "-P", "-c", PICKER],
+                            env={**os.environ, "FIST_KB_PICKER_TITLE": title}, stdin=subprocess.DEVNULL,
+                            capture_output=True, encoding="utf-8", **options)
+    if result.returncode == NO_PICKER:
+        raise ValueError("This host has no desktop folder picker (it needs a desktop session and tkinter). "
+                         "Supply the folder in chat to kb_setup.")
+    result.check_returncode()
     return result.stdout.strip() or None
 
 

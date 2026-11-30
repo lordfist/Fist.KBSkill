@@ -4,9 +4,9 @@
 
 Fist KB helps agents remember the decisions, facts and context that matter across sessions. It focuses on a simple job: keeping useful knowledge organised and making it easy to find when it is needed. Knowledge lives in readable local files, with a small set of tools for saving, finding and updating it.
 
-## Install (Windows)
+## Install
 
-Requires Git and Claude Code or the Codex CLI on Windows. First launch needs internet access to prepare the private Python runtime and dependencies through uv.
+Works on Windows, macOS and Linux. Requires Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) on PATH, and Claude Code or the Codex CLI. First launch needs internet access to prepare the private Python runtime and dependencies through uv.
 
 ### Claude Code
 
@@ -74,7 +74,7 @@ uv run --locked python -m unittest discover -s tests -v
 uv run --locked python scripts/build_release.py
 ```
 
-The guided desktop launcher and folder picker currently support Windows. See [validation](VALIDATION.md) for the scope of testing.
+The plugin launcher (`scripts/launch.py`) is plain Python started through uv on every platform. The folder picker uses tkinter when a desktop session is available; otherwise give the folder in chat. See [validation](VALIDATION.md) for the scope of testing.
 
 [Usage and data format](docs/USAGE.md) · [Client integration](docs/INTEGRATIONS.md)
 

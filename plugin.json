@@ -13,7 +13,7 @@
       "interface": {
         "displayName": "Fist KB",
         "shortDescription": "Knowledge for your agents",
-        "longDescription": "Choose a local KnowledgeBase for each project. Recall decisions, facts and evidence, and save changes that are checked and echoed back. Windows desktop integration; Python CLI also available.",
+        "longDescription": "Choose a local KnowledgeBase for each project. Recall decisions, facts and evidence, and save changes that are checked and echoed back. Runs on Windows, macOS and Linux with uv; Python CLI also available.",
         "developerName": "Fist",
         "category": "Developer Tools",
         "capabilities": ["Read", "Write"],

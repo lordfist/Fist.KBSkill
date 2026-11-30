@@ -18,4 +18,4 @@ Keep setup short, but distinguish a connected service from a loaded working-memo
 
 An existing entry that matches the current template needs no repeated consent or rewrite; for an older block, show the changed text and update it only with consent. On later setup/recovery, load the working skill, verify runtime as relevant, load the orientation as above, and retrieve current records.
 
-No global active KB exists. Project-mode calls always carry the current project. Setup does not change agent identity, and it migrates only on an explicit `migrate` request. First launch may need internet to prepare the private Windows runtime. If startup fails, report the actual failure rather than inventing a replacement memory location.
+No global active KB exists. Project-mode calls always carry the current project. Setup does not change agent identity, and it migrates only on an explicit `migrate` request. First launch may need internet to prepare the private runtime through uv. If startup fails, report the actual failure rather than inventing a replacement memory location.

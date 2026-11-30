@@ -8,8 +8,8 @@
   "mcpServers": {
     "fist-kb": {
       "type": "stdio",
-      "command": "powershell.exe",
-      "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "${CLAUDE_PLUGIN_ROOT}/scripts/launch.ps1"]
+      "command": "uv",
+      "args": ["run", "--no-project", "--no-config", "--python", ">=3.11", "${CLAUDE_PLUGIN_ROOT}/scripts/launch.py", "mcp"]
     }
   }
 }

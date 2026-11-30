@@ -7,8 +7,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "powershell.exe",
-            "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "${CLAUDE_PLUGIN_ROOT}/scripts/session-context.ps1"],
+            "command": "uv",
+            "args": ["run", "--offline", "--no-project", "--no-config", "--python", ">=3.11", "${CLAUDE_PLUGIN_ROOT}/scripts/launch.py", "session-context"],
             "timeout": 30,
             "statusMessage": "Loading Fist KB core"
           }
