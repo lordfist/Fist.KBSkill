@@ -1,0 +1,213 @@
+"""Per-project install: owned files only, user settings preserved, CLI and hooks work, clean uninstall."""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import patch
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+INSTALLER = REPOSITORY / "scripts" / "install_project.py"
+
+
+def load_installer():
+    spec = importlib.util.spec_from_file_location("fist_kb_install_project", INSTALLER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def files(root: Path) -> dict[str, bytes]:
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*"))
+            if p.is_file() and ".git" not in p.relative_to(root).parts}
+
+
+class InstallProjectTests(unittest.TestCase):
+    def setUp(self):
+        fixture = tempfile.TemporaryDirectory(prefix="install-project-", dir=os.environ.get("FIST_KB_TEST_TMP"))
+        self.area = Path(fixture.name).resolve()
+        self.addCleanup(fixture.cleanup)
+        self.project = self.area / "Project č with spaces"
+        self.project.mkdir()
+        (self.project / ".git").mkdir()
+        self.home = self.area / "home"
+        self.home.mkdir()
+        self.env = {key: value for key, value in os.environ.items()
+                    if key not in {"FIST_KB_ROOT", "CLAUDE_PROJECT_DIR", "PLUGIN_ROOT", "FIST_KB_PLUGIN_ROOT"}}
+        # Any write to the user's home folder would land here and fail the checks.
+        self.env.update(HOME=str(self.home), USERPROFILE=str(self.home), CODEX_HOME=str(self.home / ".codex"),
+                        XDG_CONFIG_HOME=str(self.home / ".config"), XDG_DATA_HOME=str(self.home / ".local/share"),
+                        XDG_CACHE_HOME=str(self.home / ".cache"), PYTHONDONTWRITEBYTECODE="1")
+        self.user_settings = {"permissions": {"allow": ["Bash(ls:*)"]},
+                              "hooks": {"SessionStart": [{"matcher": "startup",
+                                                          "hooks": [{"type": "command", "command": "echo mine"}]}]}}
+        self.user_toml = 'model = "x"\n\n[mcp_servers.other]\ncommand = "foo"\n'
+
+    def add_user_settings(self):
+        (self.project / ".claude").mkdir(exist_ok=True)
+        (self.project / ".claude" / "settings.local.json").write_text(json.dumps(self.user_settings), "utf-8")
+        (self.project / ".codex").mkdir(exist_ok=True)
+        (self.project / ".codex" / "config.toml").write_text(self.user_toml, "utf-8")
+
+    def installer(self, *args, ok=True):
+        result = subprocess.run([sys.executable, "-B", str(INSTALLER), str(self.project), "--json", *args],
+                                env=self.env, capture_output=True, encoding="utf-8", timeout=120)
+        value = json.loads(result.stdout)
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        return value
+
+    def cli(self, *args, input=None, cwd=None):
+        wrapper = ([str(self.project / ".fist-kb" / "fist-kb.cmd")] if os.name == "nt"
+                   else ["sh", str(self.project / ".fist-kb" / "fist-kb")])
+        result = subprocess.run([*wrapper, *args], cwd=cwd or self.project, env=self.env, input=input,
+                                capture_output=True, encoding="utf-8", timeout=120)
+        self.assertNotIn("Traceback", result.stderr, result.stderr)
+        return result.returncode, json.loads(result.stdout)
+
+    def test_install_writes_only_project_files_and_keeps_user_settings(self):
+        self.add_user_settings()
+        value = self.installer()
+        self.assertTrue(value["ok"])
+        home = self.project / ".fist-kb"
+        for name in ("run.py", "fist-kb", "fist-kb.cmd", "python-path", "install.json", ".gitignore",
+                     "fist_kb/_manifest.json", "fist_kb/_engine/kb.py", "docs/USAGE.md"):
+            self.assertTrue((home / name).is_file(), name)
+        self.assertEqual(list(self.home.iterdir()), [], "The installer wrote to the home folder")
+        settings = json.loads((self.project / ".claude" / "settings.local.json").read_text("utf-8"))
+        self.assertIn("Bash(ls:*)", settings["permissions"]["allow"])
+        self.assertIn("Bash(sh .fist-kb/fist-kb read:*)", settings["permissions"]["allow"])
+        self.assertNotIn("Bash(sh .fist-kb/fist-kb write:*)", settings["permissions"]["allow"])
+        mine, ours = settings["hooks"]["SessionStart"]
+        self.assertEqual(mine, self.user_settings["hooks"]["SessionStart"][0])
+        self.assertEqual(ours["hooks"][0]["args"], [str(home / "run.py"), "session-context"])
+        self.assertEqual((self.project / ".codex" / "config.toml").read_text("utf-8"), self.user_toml)
+        self.assertFalse((self.project / ".mcp.json").exists())
+        for folder in (".claude/skills", ".agents/skills"):
+            for name in ("fist-kb", "fist-kb-setup"):
+                skill = self.project / folder / name / "SKILL.md"
+                text = skill.read_text("utf-8")
+                self.assertRegex(text, rf"^---\nname: {name}\n")
+                self.assertIn("installed for the command line", text)
+                for link in re.findall(r"\]\(([^)#]+\.md)", text):
+                    self.assertTrue((skill.parent / link).resolve().is_file(), f"{skill}: broken link {link}")
+        for path in files(self.project):
+            if path.endswith(".md"):
+                continue  # Skills and docs may mention PowerShell; installed commands and settings must not use it.
+            data = (self.project / path).read_bytes().lower()
+            self.assertNotIn(b"powershell.exe", data, path)
+            self.assertNotIn(b".ps1", data, path)
+
+    def test_command_line_and_both_hooks_work_in_the_installed_project(self):
+        self.installer()
+        code, value = self.cli("setup-status")
+        self.assertEqual((code, value["ready"]), (0, False))
+        code, value = self.cli("setup", "--mode", "create", "--folder", ".")
+        self.assertEqual(code, 0, value)
+        self.assertEqual(value["kb_root"], str(self.project / "KnowledgeBase"))
+        code, value = self.cli("write", "-", input=json.dumps({"by": "installer test", "changes": [
+            {"new": {"kind": "observed_fact", "title": "Installed", "statement": "Written through the wrapper č."}}]}))
+        self.assertEqual((code, value["outcome"]), (0, "committed"), value)
+        code, value = self.cli("read", "-", input='{"query": "wrapper"}', cwd=self.project)
+        self.assertEqual((code, value["matches"]), (0, 1), value)
+        code, value = self.cli("admin", "verify-tools")
+        self.assertEqual((code, value["status"]), (0, "ok"), value)
+
+        settings = json.loads((self.project / ".claude" / "settings.local.json").read_text("utf-8"))
+        hook = settings["hooks"]["SessionStart"][0]["hooks"][0]
+        claude = subprocess.run([hook["command"], *hook["args"]], cwd=self.area, env=self.env,
+                                capture_output=True, encoding="utf-8", timeout=60)
+        self.assertEqual(claude.returncode, 0, claude.stderr)
+        self.assertIn(f"Project: {self.project};", claude.stdout)
+        command = json.loads((self.project / ".codex" / "hooks.json").read_text("utf-8"))[
+            "hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        codex = subprocess.run(command, shell=True, cwd=self.project / ".fist-kb", env=self.env,
+                               capture_output=True, encoding="utf-8", timeout=60)
+        self.assertEqual(codex.returncode, 0, codex.stderr)
+        self.assertEqual(codex.stdout, claude.stdout)
+        self.assertEqual(list(self.project.rglob("__pycache__")), [])
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_reinstall_changes_nothing_and_uninstall_keeps_knowledge_and_user_settings(self):
+        self.add_user_settings()
+        self.installer()
+        before = files(self.project)
+        self.assertEqual(self.installer()["changes"], [])
+        self.assertEqual(files(self.project), before)
+        self.cli("setup", "--mode", "create", "--folder", ".")
+        kept = {name: data for name, data in files(self.project).items()
+                if name.startswith("KnowledgeBase/") or name == ".fist-kb.json"}
+        value = self.installer("--uninstall")
+        self.assertTrue(value["ok"])
+        after = files(self.project)
+        self.assertEqual({name: after[name] for name in kept}, kept)
+        self.assertEqual(json.loads(after[".claude/settings.local.json"]), self.user_settings)
+        self.assertEqual(after[".codex/config.toml"].decode("utf-8"), self.user_toml)
+        left = {name for name in after if name not in kept}
+        self.assertEqual({name for name in left if not name.startswith(".fist-kb/backup/")},
+                         {".claude/settings.local.json", ".codex/config.toml"})
+        self.assertFalse((self.project / ".agents").exists())
+
+    def test_clean_project_uninstall_leaves_nothing(self):
+        self.installer()
+        self.installer("--uninstall")
+        self.assertEqual(sorted(p.name for p in self.project.iterdir()), [".git"])
+
+    def test_dry_run_and_malformed_settings_change_nothing(self):
+        planned = self.installer("--dry-run")
+        self.assertGreater(len(planned["changes"]), 20)
+        self.assertEqual(sorted(p.name for p in self.project.iterdir()), [".git"])
+        (self.project / ".claude").mkdir()
+        (self.project / ".claude" / "settings.local.json").write_text("{not json", "utf-8")
+        before = files(self.project)
+        refused = self.installer(ok=False)
+        self.assertIn("not valid JSON", refused["error"])
+        self.assertEqual(files(self.project), before)
+
+    def test_options_choose_hosts_hooks_and_write_permission(self):
+        self.installer("--no-codex", "--no-hook", "--allow-writes")
+        self.assertFalse((self.project / ".agents").exists())
+        self.assertFalse((self.project / ".codex").exists())
+        settings = json.loads((self.project / ".claude" / "settings.local.json").read_text("utf-8"))
+        self.assertNotIn("hooks", settings)
+        self.assertIn("Bash(sh .fist-kb/fist-kb write:*)", settings["permissions"]["allow"])
+        self.installer("--no-claude")
+        self.assertFalse((self.project / ".claude").exists())
+        self.assertTrue((self.project / ".agents" / "skills" / "fist-kb" / "SKILL.md").is_file())
+
+    def test_mcp_option_adds_and_removes_only_its_server_entries(self):
+        installer = load_installer()
+        self.add_user_settings()
+        python = self.project / ".fist-kb" / "venv" / "bin" / "python"
+        options = argparse.Namespace(claude=True, codex=True, hook=True, allow_writes=False, with_mcp=True,
+                                     dry_run=False)
+        with patch.dict(os.environ, self.env, clear=True), patch.object(installer, "create_venv", return_value=python):
+            installer.install(self.project, options)
+        run_py = str(self.project / ".fist-kb" / "run.py")
+        server = json.loads((self.project / ".mcp.json").read_text("utf-8"))["mcpServers"]["fist-kb"]
+        self.assertEqual(server, {"command": str(python), "args": [run_py, "mcp"]})
+        config = tomllib.loads((self.project / ".codex" / "config.toml").read_text("utf-8"))
+        self.assertEqual(config["mcp_servers"]["fist-kb"], {"command": str(python), "args": [run_py, "mcp"]})
+        self.assertEqual(config["mcp_servers"]["other"], {"command": "foo"})
+        self.assertIn("with MCP tools", (self.project / ".claude/skills/fist-kb/SKILL.md").read_text("utf-8"))
+        options.with_mcp = False
+        with patch.dict(os.environ, self.env, clear=True):
+            installer.install(self.project, options)
+        self.assertFalse((self.project / ".mcp.json").exists())
+        self.assertEqual((self.project / ".codex" / "config.toml").read_text("utf-8"), self.user_toml)
+        (self.project / ".mcp.json").write_text(json.dumps({"mcpServers": {"fist-kb": {"command": "other"}}}), "utf-8")
+        options.with_mcp = True
+        with patch.dict(os.environ, self.env, clear=True), patch.object(installer, "create_venv", return_value=python), \
+                self.assertRaisesRegex(installer.InstallError, "different 'fist-kb' server"):
+            installer.install(self.project, options)
+
+
+if __name__ == "__main__":
+    unittest.main()

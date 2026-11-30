@@ -2,7 +2,23 @@
 
 The repository root is the shared plugin for Windows, macOS and Linux. Both marketplace files point to it. The combined ZIP contains both client manifests, Python code, skills and documentation.
 
-## Install from GitHub
+## Install into one project
+
+`install.sh` (macOS, Linux) and `install.ps1` (Windows) find Python 3.11+ (`FIST_KB_PYTHON`, then `python3`/`python`, or the `py` launcher) or prepare a private one with uv in `PROJECT/.fist-kb/python`, downloading uv into `PROJECT/.fist-kb/bin` when it is not on PATH. They then run `scripts/install_project.py`, which uses only the standard library. Run from a checkout they use it; piped from GitHub they download `FIST_KB_REPO` (default `lordfist/Fist.KBSkill`) at `FIST_KB_REF` (default `main`). PowerShell is used only by `install.ps1`, never by the installed project.
+
+| Path | Content |
+| --- | --- |
+| `.fist-kb/fist_kb/`, `.fist-kb/docs/` | Byte-exact package copy (checked against its manifest after every install) and the referenced docs |
+| `.fist-kb/run.py`, `.fist-kb/fist-kb`, `.fist-kb/fist-kb.cmd` | Entry point and `sh`/`cmd` wrappers; KB commands get `--project` for this project automatically |
+| `.fist-kb/python-path`, `.fist-kb/install.json` | The interpreter used for the install; the installed version and options |
+| `.claude/skills/fist-kb*/`, `.agents/skills/fist-kb*/` | The working and setup skills, with a preamble that maps each tool to its command |
+| `.claude/settings.local.json` | SessionStart hook (exec form) and permission to run reads; `--allow-writes` adds writes |
+| `.codex/hooks.json` | SessionStart hook; Codex runs it in a trusted project after review in `/hooks` |
+| `.mcp.json`, `.codex/config.toml`, `.fist-kb/venv/` | Only with `--with-mcp`: the MCP server in a private environment (uv or pip, network once) |
+
+The installer reads every settings file it may change before writing anything, refuses malformed ones, changes only its own entries, keeps a copy of a changed user file in `.fist-kb/backup/`, and does not write to the home folder. `--uninstall` removes the same entries and files and keeps `KnowledgeBase` and `.fist-kb.json`. The hook and MCP entries name this machine's interpreter, so keep `.claude/settings.local.json`, `.codex/hooks.json` and `.fist-kb.json` out of shared commits; each developer runs the installer.
+
+## Install from GitHub as a plugin
 
 Requires Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) on PATH and the chosen client. The repository supplies both marketplace manifests; no separate source checkout is needed.
 
@@ -28,7 +44,7 @@ codex plugin add fist-kb@fist-kb-local
 
 The marketplace name is `fist-kb-local` for both clients, including when installed from GitHub.
 
-Start a new chat in the intended project, reload the client if prompted, and ask **“Set up Fist KB for this project.”** Both clients start the server and hook through `uv run ... scripts/launch.py`, the same on every platform.
+Start a new chat in the intended project, reload the client if prompted, and ask **“Set up Fist KB for this project.”** Both clients start the server and hook through `uv run ... scripts/launch.py`, the same on every platform. If uv is missing, the server cannot start; the setup skill then offers to install uv with the user's consent, or the per-project install, which needs no uv.
 
 ## Install a local checkout
 

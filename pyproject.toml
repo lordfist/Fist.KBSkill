@@ -31,5 +31,5 @@ fist-kb = "fist_kb.cli:main"
 packages = ["src/fist_kb"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/tests", "/scripts", "/docs", "/examples", "/skills", "/hooks", "/.agents", "/.claude-plugin", "/.codex-plugin", "/plugin.json", "/mcp.json", "/.gitignore", "/.gitattributes", "/README.md", "/LICENSE", "/CHANGELOG.md", "/PROVENANCE.json", "/pyproject.toml", "/uv.lock"]
+include = ["/src", "/tests", "/scripts", "/docs", "/examples", "/skills", "/hooks", "/.agents", "/.claude-plugin", "/.codex-plugin", "/plugin.json", "/mcp.json", "/.gitignore", "/.gitattributes", "/README.md", "/LICENSE", "/CHANGELOG.md", "/PROVENANCE.json", "/pyproject.toml", "/uv.lock", "/install.sh", "/install.ps1"]
 

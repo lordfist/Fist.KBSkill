@@ -4,6 +4,8 @@
 
 - Run the plugin on Windows, macOS and Linux. `scripts/launch.py` replaces `launch.ps1` and `session-context.ps1`; both clients start it through `uv run`, so uv on PATH is now a prerequisite instead of being downloaded by the launcher. The private runtime (Python 3.12.15 and locked dependencies) moves to the platform's per-user data folder; on Windows it stays in `%LOCALAPPDATA%\FistKB\runtime`. The session-start hook still only reads and never downloads.
 - The Codex session-start hook now runs on every platform instead of being a no-op outside Windows.
+- Install into one project instead of globally: `install.sh` (macOS, Linux) or `install.ps1` (Windows) runs the standard-library `scripts/install_project.py`, which copies the package into `PROJECT/.fist-kb/`, adds the skills to `.claude/skills/` and `.agents/skills/` and the session-start hook to `.claude/settings.local.json` and `.codex/hooks.json`. Agents use the KB through `sh .fist-kb/fist-kb` (or `.fist-kb\fist-kb.cmd`), so no MCP server, virtual environment or network is needed; `--with-mcp` adds the MCP server in a private environment. Without Python 3.11+ the scripts prepare one with uv inside the project. Existing settings are merged and kept; `--dry-run` previews and `--uninstall` removes only what was added, never the KB.
+- The setup skill offers to install uv when the plugin's MCP server cannot start without it.
 - CLI: `fist-kb --project DIR read|write|admin|prepare|guest` uses the KB saved for that project in `.fist-kb.json`, the same selection the project-mode MCP server uses, and ignores `FIST_KB_ROOT`.
 - The setup folder picker uses tkinter in a child process instead of a PowerShell WinForms dialog. Without a desktop session or tkinter it asks for the folder in chat.
 

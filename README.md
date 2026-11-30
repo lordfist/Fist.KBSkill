@@ -4,9 +4,9 @@
 
 Fist KB helps agents remember the decisions, facts and context that matter across sessions. It focuses on a simple job: keeping useful knowledge organised and making it easy to find when it is needed. Knowledge lives in readable local files, with a small set of tools for saving, finding and updating it.
 
-## Install
+## Install as a plugin
 
-Works on Windows, macOS and Linux. Requires Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) on PATH, and Claude Code or the Codex CLI. First launch needs internet access to prepare the private Python runtime and dependencies through uv.
+Install once and the plugin is available in every project. Requires Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) on PATH, and Claude Code or the Codex CLI. First launch needs internet access to prepare the private Python runtime and dependencies through uv.
 
 ### Claude Code
 
@@ -28,7 +28,23 @@ codex plugin marketplace add lordfist/Fist.KBSkill
 codex plugin add fist-kb@fist-kb-local
 ```
 
-### Choose your KB folder
+## Or install into one project
+
+For a project that should carry its own copy, with nothing installed globally. Works on Windows, macOS and Linux, for Claude Code and Codex. Run in a terminal, in the project folder:
+
+```text
+# macOS / Linux
+curl -LsSf https://raw.githubusercontent.com/lordfist/Fist.KBSkill/main/install.sh | sh
+
+# Windows (PowerShell)
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/lordfist/Fist.KBSkill/main/install.ps1)))
+```
+
+From a checkout, run `sh install.sh /path/to/project` or `install.ps1 C:\path\to\project` instead. The installer uses Python 3.11+ if one is available; otherwise it prepares a private Python with uv inside the project.
+
+It adds `.fist-kb/` (the package and a `fist-kb` command), the two skills in `.claude/skills/` and `.agents/skills/`, and the session-start hook in `.claude/settings.local.json` and `.codex/hooks.json`, keeping any settings already there. Agents use the KB through the command line (`sh .fist-kb/fist-kb read -`, or `.fist-kb\fist-kb.cmd` on Windows), so no MCP server, virtual environment or network is needed. Add `--with-mcp` for the MCP tools as well, `--dry-run` to preview, and `--uninstall` to remove everything the installer added; the KB itself is always kept. Re-run the installer to upgrade. Then [choose your KB folder](#choose-your-kb-folder); Codex also needs the project trusted and the hook reviewed in `/hooks`.
+
+## Choose your KB folder
 
 Start a new chat in your project, reloading the client if prompted, and ask:
 
