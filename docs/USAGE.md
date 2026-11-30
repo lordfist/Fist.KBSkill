@@ -25,6 +25,13 @@ fist-kb --kb /absolute/path/to/project/KnowledgeBase admin validate
 
 Initialization creates `KnowledgeBase` and refuses an existing KB. The KB is bound to its parent folder (`core.binding.root`): a copied or moved KB refuses to load instead of silently rebinding. For project evidence, put the KB directly under the actual project root. A separate store has its own parent as the evidence boundary; setup requires explicit acknowledgement and never expands source access. It does not import conversations. `FIST_KB_ROOT` can supply the same path when `--kb` is omitted; it names the KB directory, not its parent.
 
+A project with a saved selection (`.fist-kb.json`, written by `fist-kb setup` or `kb_setup`) can be named instead of its KB. `--project` goes before the command, accepts a relative path, works for `read`, `write`, `admin`, `prepare` and `guest`, and ignores `FIST_KB_ROOT`, like the project-mode MCP server:
+
+```text
+fist-kb setup /absolute/path/to/project --mode create --folder /absolute/path/to/project
+fist-kb --project . read '{"topic": "startup_checks"}'
+```
+
 | File | Purpose |
 | --- | --- |
 | `core.json` | Orientation (purpose, owner, current task, pins, routes), revision and the hashes of the other state files. Written last: the commit marker. |

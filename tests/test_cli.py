@@ -124,6 +124,37 @@ class PublicCliTests(unittest.TestCase):
         self.assertEqual(orientation["mode"], "orientation")
         self.assertEqual(snapshot(self.project), before)
 
+    def test_project_selects_its_saved_kb_and_ignores_the_environment(self):
+        other = self.area / "other"
+        other.mkdir()
+        self.command("init", other)
+        refused = self.command("--project", self.project, "read", ok=False)
+        self.assertEqual(refused["error"]["code"], "invocation_failed")
+        self.assertIn("No KB is selected", refused["error"]["message"])
+        self.assertEqual(list(self.project.glob(".fist-kb*")), [], "A refused read must not save a selection")
+        setup = self.command("setup", self.project, "--mode", "existing", "--folder", self.project)
+        self.assertTrue(setup["ready"], setup)
+        env = {**self.env, "FIST_KB_ROOT": str(other / "KnowledgeBase")}
+        written = self.command("--project", self.project, "write", "-", env=env,
+                               input=json.dumps({"by": "Synthetic regression", "changes": [new(title="Via project")]}))
+        self.assertEqual(written["outcome"], "committed", written)
+        self.assertEqual(self.revision(), 2)
+        self.assertEqual(self.revision(other / "KnowledgeBase"), 1, "FIST_KB_ROOT must not be used with --project")
+        relative = subprocess.run([sys.executable, "-X", "utf8", "-B", "-m", "fist_kb", "--project", ".", "read", "-"],
+                                  cwd=self.project, env=env, capture_output=True, encoding="utf-8", timeout=60,
+                                  input=json.dumps({"query": "Via project"}))
+        self.assertEqual(relative.returncode, 0, relative.stdout + relative.stderr)
+        self.assertEqual(json.loads(relative.stdout)["matches"], 1)
+
+    def test_project_is_exclusive_with_kb_and_limited_to_kb_commands(self):
+        before = snapshot(self.project)
+        both = self.command("--project", self.project, "--kb", self.kb, "read", ok=False)
+        self.assertIn("not both", both["error"]["message"])
+        for command in (["mcp"], ["init", self.area / "x"], ["setup-status", self.project]):
+            refused = self.command("--project", self.project, *command, ok=False)
+            self.assertIn("--project selects the KB", refused["error"]["message"])
+        self.assertEqual(snapshot(self.project), before)
+
     def test_package_tool_identity_does_not_require_seed_provenance(self):
         before = snapshot(self.project)
         result = self.native("admin", "verify-tools")

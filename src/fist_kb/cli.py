@@ -4,11 +4,26 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import uuid
 
 from .runtime import configured_root
+
+
+PROJECT_COMMANDS = {"read", "write", "admin", "prepare", "guest"}
+
+
+def project_root(value: str) -> Path:
+    """The KB saved for a project by setup (.fist-kb.json); inherited FIST_KB_ROOT plays no part."""
+    from .setup import read_binding
+    project = Path(value).expanduser().absolute()
+    root = read_binding(project)
+    if root is None:
+        raise ValueError(f"No KB is selected for {project}. Run `fist-kb setup {project} --mode create` "
+                         "(or --mode existing --folder PATH) first.")
+    return root
 
 
 class WriteLocked(RuntimeError):
@@ -68,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fist-kb", allow_abbrev=False,
         description="Local, typed knowledge records with one read and one write operation. No agent role is installed.")
     parser.add_argument("--kb", help="Exact KnowledgeBase data directory (or set FIST_KB_ROOT)")
+    parser.add_argument("--project", help="Project directory whose saved KB selection (.fist-kb.json) to use for "
+                        "read, write, admin, prepare or guest; ignores FIST_KB_ROOT")
     parser.add_argument("--project-mode", action="store_true", help="MCP uses saved per-project selections, ignoring FIST_KB_ROOT")
     parser.add_argument("--version", action="store_true", help="Show the installed package version")
     parser.add_argument("command", nargs="?",
@@ -82,6 +99,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 0
     try:
+        if args.project is not None:
+            if args.kb:
+                raise ValueError("Choose --project or --kb, not both.")
+            if args.command not in PROJECT_COMMANDS:
+                raise ValueError("--project selects the KB for read, write, admin, prepare and guest. "
+                                 "setup, setup-status and session-context take the project as their own argument; "
+                                 "the MCP server uses --project-mode.")
         if args.command == "init":
             subparser = argparse.ArgumentParser(prog="fist-kb init", allow_abbrev=False)
             subparser.add_argument("project_dir")
@@ -133,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
             if text:
                 print(text)
             return 0
-        root = configured_root(args.kb)
+        root = project_root(args.project) if args.project is not None else configured_root(args.kb)
         if not root.is_dir():
             raise ValueError(f"KnowledgeBase directory does not exist: {root}")
         module, rest = "kb", [args.command, *args.arguments]

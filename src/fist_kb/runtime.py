@@ -26,7 +26,7 @@ def configured_root(value: str | os.PathLike[str] | None = None) -> Path:
     """Resolve the explicitly selected data directory without creating anything."""
     selected = value if value is not None else os.environ.get("FIST_KB_ROOT")
     if selected is None or not str(selected).strip():
-        raise ValueError("Select a KB with --kb PATH or FIST_KB_ROOT; no implicit data root is used.")
+        raise ValueError("Select a KB with --kb PATH, --project DIR or FIST_KB_ROOT; no implicit data root is used.")
     return Path(selected).expanduser().resolve()
 
 
