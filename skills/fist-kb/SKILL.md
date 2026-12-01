@@ -37,6 +37,7 @@ Within authorized KB maintenance, save material owner decisions and corrections,
 - Do not save greetings, repeated status updates, speculative claims as facts, or a transcript of every action. Read or search related records first; update an existing record when it covers the topic; create a new one for distinct knowledge.
 - After a correction, keep the current answer in `statement` and a short `resolution`, log the reason, and when a separate record replaces another, mark the old one `superseded` with `by` so the old lookup reaches the new answer.
 - Keep core compact: purpose, owner, the current task, pins and route descriptions belong there; detail belongs in records.
+- If the orientation's core has no `purpose` or `owner`, ask the user for the missing one at the start of the session, before other KB work, and save only what they confirm, in their words, with `core` operations and `expect_revision`. Until an owner is set, writes are refused unless the host sets `KB_ACTOR`. If the user declines, continue without.
 
 Kinds, statuses and extra fields (every kind also has `title`, `statement`, `topics`, `related`, `sources`, `origin`, `resolution`):
 

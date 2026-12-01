@@ -83,6 +83,24 @@ class SessionContextTests(unittest.TestCase):
         self.assertLessEqual(len(text.encode("utf-8")), OUTPUT_LIMIT)
         self.assertEqual(snapshot(self.area), before, "The session-start read changed files")
 
+    def test_missing_purpose_or_owner_asks_the_agent_to_get_them_from_the_user(self):
+        lines = self.hook("--project", self.project).splitlines()
+        self.assertEqual(len(lines), 4, lines)
+        self.assertIn("This KB has no purpose and owner.", lines[2])
+        self.assertIn('{"expect_revision": 1, "changes": [{"core": {"purpose": "..."}}, {"core": {"owner": "..."}}]',
+                      lines[2])
+        self.assertIn("writes are refused unless the host sets KB_ACTOR", lines[2])
+        self.assertEqual(self.shown_core("\n".join(lines)), self.core())
+        kb = KnowledgeBase(self.kb)
+        self.assertTrue(kb.write({"changes": [{"core": {"purpose": "Synthetic memory"}}], "expect_revision": 1})["ok"])
+        lines = self.hook("--project", self.project).splitlines()
+        self.assertIn("This KB has no owner.", lines[2])
+        self.assertNotIn("purpose", lines[2])
+        self.assertTrue(kb.write({"changes": [{"core": {"owner": "Tester"}}], "expect_revision": 2})["ok"])
+        lines = self.hook("--project", self.project).splitlines()
+        self.assertEqual(len(lines), 3, lines)
+        self.assertNotIn("This KB has no", "\n".join(lines))
+
     def test_project_comes_from_argument_then_claude_project_dir_then_working_directory(self):
         expected = self.core()
         self.assertEqual(self.shown_core(self.hook(env={**self.env, "CLAUDE_PROJECT_DIR": str(self.project)})),

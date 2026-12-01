@@ -66,11 +66,33 @@ def session_context(project: Path) -> str:
         else:
             scope = ("The first orientation page (kb_read with no keys) follows. Read the rest with kb_read "
                      "{\"continue\": TOKEN} using its continue token, or call kb_read({}) for the default page.")
-        text = f"{lead}\n{scope} {rules}\n{compact(value)}"
+        ask = missing_core_request(value, revision)
+        text = "\n".join([lead, f"{scope} {rules}", *([ask] if ask else []), compact(value)])
         if fits(text):
             return text
     return (f"Fist KB project memory: project {project}, KB {root}. Its orientation is larger than this hook may "
-            f"add. Call kb_read with this project and no keys before relying on it. {rules}")
+            f"add. Call kb_read with this project and no keys before relying on it. {rules}"
+            + (f"\n{ask}" if ask else ""))
+
+
+def missing_core_request(orientation: dict, revision: int) -> str:
+    """One line asking the agent to get a missing purpose or owner from the user, so every host asks at the start."""
+    results = orientation.get("results") if isinstance(orientation.get("results"), list) else []
+    core = next((part["core"] for part in results if isinstance(part, dict) and isinstance(part.get("core"), dict)),
+                None)
+    if core is None:
+        return ""
+    missing = [key for key in ("purpose", "owner") if not core.get(key)]
+    if not missing:
+        return ""
+    names, them = " and ".join(missing), "them" if len(missing) > 1 else "it"
+    changes = ", ".join(f'{{"core": {{"{key}": "..."}}}}' for key in missing)
+    return (f"This KB has no {names}. At the start of this session, before other KB work, ask the user for {them} "
+            f"(you may propose a draft from the project) and save only what the user confirms, in their words, in "
+            f"one kb_write: {{\"expect_revision\": {revision}, \"changes\": [{changes}], \"note\": \"...\"}}."
+            + (" Until an owner is set, KB writes are refused unless the host sets KB_ACTOR." if "owner" in missing
+               else "")
+            + " If the user declines, continue without.")
 
 
 def compact(value) -> str:
