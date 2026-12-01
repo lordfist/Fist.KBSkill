@@ -12,7 +12,7 @@ The repository root is the shared plugin for Windows, macOS and Linux. Both mark
 | `.fist-kb/run.py`, `.fist-kb/fist-kb`, `.fist-kb/fist-kb.cmd` | Entry point and `sh`/`cmd` wrappers; KB commands get `--project` for this project automatically |
 | `.fist-kb/python-path`, `.fist-kb/install.json` | The interpreter used for the install; the installed version and options |
 | `.claude/skills/fist-kb*/`, `.agents/skills/fist-kb*/` | The working and setup skills, with a preamble that maps each tool to its command |
-| `.claude/settings.local.json` | SessionStart hook (exec form) and permission to run reads; `--allow-writes` adds writes |
+| `.claude/settings.local.json` | SessionStart hook (exec form), permission to run reads and to write request files in `.fist-kb/requests/`, and with `--with-mcp` the read tools; `--allow-writes` adds writes (command and MCP tool) |
 | `.codex/hooks.json` | SessionStart hook; Codex runs it in a trusted project after review in `/hooks` |
 | `.mcp.json`, `.codex/config.toml`, `.fist-kb/venv/` | Only with `--with-mcp`: the MCP server in a private environment (uv or pip, network once) |
 

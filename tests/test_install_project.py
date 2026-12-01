@@ -85,6 +85,9 @@ class InstallProjectTests(unittest.TestCase):
         self.assertIn("Bash(ls:*)", settings["permissions"]["allow"])
         self.assertIn("Bash(sh .fist-kb/fist-kb read:*)", settings["permissions"]["allow"])
         self.assertNotIn("Bash(sh .fist-kb/fist-kb write:*)", settings["permissions"]["allow"])
+        self.assertIn("Edit(/.fist-kb/requests/**)", settings["permissions"]["allow"])
+        self.assertFalse([rule for rule in settings["permissions"]["allow"] if rule.startswith("mcp__")])
+        self.assertIn("requests/", (home / ".gitignore").read_text("utf-8"))
         mine, ours = settings["hooks"]["SessionStart"]
         self.assertEqual(mine, self.user_settings["hooks"]["SessionStart"][0])
         self.assertEqual(ours["hooks"][0]["args"], [str(home / "run.py"), "session-context"])
@@ -117,6 +120,24 @@ class InstallProjectTests(unittest.TestCase):
         self.assertEqual((code, value["outcome"]), (0, "committed"), value)
         code, value = self.cli("read", "-", input='{"query": "wrapper"}', cwd=self.project)
         self.assertEqual((code, value["matches"]), (0, 1), value)
+        # Requests in .fist-kb/requests/ are used once and removed; @files elsewhere are left alone.
+        requests = self.project / ".fist-kb" / "requests"
+        requests.mkdir()
+        (requests / "save.json").write_text(json.dumps({"by": "installer test", "changes": [
+            {"new": {"kind": "observed_fact", "title": "From file", "statement": "Sent as a request file."}}]}), "utf-8")
+        code, value = self.cli("write", "@.fist-kb/requests/save.json")
+        self.assertEqual((code, value["outcome"]), (0, "committed"), value)
+        (requests / "find.json").write_text('{"query": "request file"}', "utf-8")
+        code, value = self.cli("read", "@.fist-kb/requests/find.json")
+        self.assertEqual((code, value["matches"]), (0, 1), value)
+        self.assertEqual(list(requests.iterdir()), [])
+        (self.project / "keep.json").write_text('{"query": "wrapper"}', "utf-8")
+        code, value = self.cli("read", "@keep.json")
+        self.assertEqual(code, 0, value)
+        self.assertTrue((self.project / "keep.json").is_file())
+        (self.project / "keep.json").unlink()
+        code, value = self.cli("read")
+        self.assertEqual(code, 0, value)
         code, value = self.cli("admin", "verify-tools")
         self.assertEqual((code, value["status"]), (0, "ok"), value)
 
@@ -178,6 +199,7 @@ class InstallProjectTests(unittest.TestCase):
         settings = json.loads((self.project / ".claude" / "settings.local.json").read_text("utf-8"))
         self.assertNotIn("hooks", settings)
         self.assertIn("Bash(sh .fist-kb/fist-kb write:*)", settings["permissions"]["allow"])
+        self.assertFalse([rule for rule in settings["permissions"]["allow"] if rule.startswith("mcp__")])
         self.installer("--no-claude")
         self.assertFalse((self.project / ".claude").exists())
         self.assertTrue((self.project / ".agents" / "skills" / "fist-kb" / "SKILL.md").is_file())
@@ -197,10 +219,24 @@ class InstallProjectTests(unittest.TestCase):
         self.assertEqual(config["mcp_servers"]["fist-kb"], {"command": str(python), "args": [run_py, "mcp"]})
         self.assertEqual(config["mcp_servers"]["other"], {"command": "foo"})
         self.assertIn("with MCP tools", (self.project / ".claude/skills/fist-kb/SKILL.md").read_text("utf-8"))
+        local = self.project / ".claude" / "settings.local.json"
+        allow = json.loads(local.read_text("utf-8"))["permissions"]["allow"]
+        self.assertIn("mcp__fist-kb__kb_read", allow)
+        self.assertIn("mcp__fist-kb__kb_status", allow)
+        self.assertNotIn("mcp__fist-kb__kb_write", allow)
+        options.allow_writes = True
+        with patch.dict(os.environ, self.env, clear=True), patch.object(installer, "create_venv", return_value=python):
+            installer.install(self.project, options)
+        allow = json.loads(local.read_text("utf-8"))["permissions"]["allow"]
+        self.assertIn("mcp__fist-kb__kb_write", allow)
+        self.assertIn("Bash(sh .fist-kb/fist-kb write:*)", allow)
+        options.allow_writes = False
         options.with_mcp = False
         with patch.dict(os.environ, self.env, clear=True):
             installer.install(self.project, options)
         self.assertFalse((self.project / ".mcp.json").exists())
+        self.assertFalse([rule for rule in json.loads(local.read_text("utf-8"))["permissions"]["allow"]
+                          if rule.startswith("mcp__")])
         self.assertEqual((self.project / ".codex" / "config.toml").read_text("utf-8"), self.user_toml)
         (self.project / ".mcp.json").write_text(json.dumps({"mcpServers": {"fist-kb": {"command": "other"}}}), "utf-8")
         options.with_mcp = True

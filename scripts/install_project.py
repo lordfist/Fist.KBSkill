@@ -39,8 +39,15 @@ HOOK_MATCHER = "startup|resume|clear|compact"
 HOOK_STATUS = "Loading Fist KB core"
 TOML_BEGIN = "# >>> fist-kb: managed by the Fist KB installer; re-run it to change, --uninstall to remove"
 TOML_END = "# <<< fist-kb"
-READ_PERMISSIONS = ["Bash(sh .fist-kb/fist-kb read:*)", "Bash(sh .fist-kb/fist-kb setup-status:*)"]
+# Claude Code permission rules. Requests travel as files in .fist-kb/requests/ rather than JSON in the command:
+# JSON braces and quotes in a command can make Claude Code ask even where an allow rule matches (for example
+# under permissions.blockReadsOutsideWorkingDirectories). "/..." anchors to the project (primary working dir).
+READ_PERMISSIONS = ["Bash(sh .fist-kb/fist-kb read:*)", "Bash(sh .fist-kb/fist-kb setup-status:*)",
+                    "Edit(/.fist-kb/requests/**)"]
 WRITE_PERMISSIONS = ["Bash(sh .fist-kb/fist-kb write:*)"]
+MCP_READ_PERMISSIONS = ["mcp__fist-kb__kb_read", "mcp__fist-kb__kb_status"]
+MCP_WRITE_PERMISSIONS = ["mcp__fist-kb__kb_write"]
+ALL_PERMISSIONS = READ_PERMISSIONS + WRITE_PERMISSIONS + MCP_READ_PERMISSIONS + MCP_WRITE_PERMISSIONS
 
 RUN_PY = '''"""Fist KB project-local entry point, written by the Fist KB installer. Do not edit; re-run the installer.
 
@@ -82,7 +89,19 @@ elif command == "session-context" and "--project" not in args:
     args.append(PROJECT)
 elif command == "mcp":
     args = ["--project-mode", *args]
-sys.exit(main(args))
+try:
+    code = main(args)
+finally:
+    # A request passed as @.fist-kb/requests/NAME.json is used once: remove it after the command has run.
+    requests = os.path.normcase(os.path.join(HOME, "requests"))
+    for value in args:
+        path = os.path.abspath(value[1:]) if value.startswith("@") else ""
+        if path.endswith(".json") and os.path.normcase(os.path.dirname(path)) == requests:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+sys.exit(code)
 '''
 
 WRAPPER_SH = '''#!/bin/sh
@@ -127,6 +146,7 @@ python/
 venv/
 bin/
 backup/
+requests/
 python-path
 """
 
@@ -144,14 +164,21 @@ PREAMBLE = """
 > | --- | --- |
 > | `kb_status(project, verify_runtime=true)` | `sh .fist-kb/fist-kb setup-status`; to verify the runtime, also `sh .fist-kb/fist-kb admin verify-tools` |
 > | `kb_setup(project, mode, folder, replace?, allow_separate_store?, by?)` | `sh .fist-kb/fist-kb setup --mode create\\|existing\\|migrate --folder DIR [--replace] [--allow-separate-store] [--by NAME]` |
-> | `kb_read(request)` | `sh .fist-kb/fist-kb read -` with the request JSON on stdin (`{}` for the orientation) |
-> | `kb_write(request)` | `sh .fist-kb/fist-kb write -` with the request JSON on stdin |
+> | `kb_read(request)` | `sh .fist-kb/fist-kb read @.fist-kb/requests/NAME.json`; for the orientation (`{}`) just `sh .fist-kb/fist-kb read` |
+> | `kb_write(request)` | `sh .fist-kb/fist-kb write @.fist-kb/requests/NAME.json` |
 >
-> Send JSON on stdin (for example a quoted heredoc: `sh .fist-kb/fist-kb read - <<'JSON'` ... `JSON`) or as
-> `@path/to/request.json`, never as a shell-quoted argument. In Windows PowerShell or cmd use
-> `.fist-kb\\fist-kb.cmd` in place of `sh .fist-kb/fist-kb`. There is no folder picker here: ask the user for the
-> folder and pass `--folder`. Each command prints one JSON result; a non-zero exit code means it was refused or
-> failed, and the JSON says why.
+> Pass request JSON in a file, never in the command itself. Write the request with your file tool to a new file
+> `.fist-kb/requests/NAME.json` (a short name not used before in this session), then run the command with
+> `@.fist-kb/requests/NAME.json`; the command deletes that file after it has run. JSON in the command line (a
+> heredoc, a pipe or a quoted argument) can make the host ask for approval even where the project allows the
+> command. In Windows PowerShell or cmd use `.fist-kb\\fist-kb.cmd` in place of `sh .fist-kb/fist-kb`. There is no
+> folder picker here: ask the user for the folder and pass `--folder`. Each command prints one JSON result; a
+> non-zero exit code means it was refused or failed, and the JSON says why.
+>
+> Run each command as a shell call of its own that starts with `sh .fist-kb/fist-kb`: no `cd ... &&` before it,
+> and nothing after it with `;`, `&&`, `||` or `|`, not even `echo $?`. The project's permission rules allow only
+> a command that starts that way and holds nothing else, so a chained command makes the user approve it again.
+> Read the outcome from the printed JSON, and run any other check as a separate call.
 """
 
 
@@ -300,8 +327,18 @@ def merge_session_start(settings: dict, group: dict | None) -> None:
             del settings["hooks"]
 
 
+def wanted_permissions(options: argparse.Namespace) -> list[str]:
+    """Reads always; writes only with --allow-writes; the MCP tool rules only with --with-mcp."""
+    if not options.claude:
+        return []
+    rules = READ_PERMISSIONS + (MCP_READ_PERMISSIONS if options.with_mcp else [])
+    if options.allow_writes:
+        rules += WRITE_PERMISSIONS + (MCP_WRITE_PERMISSIONS if options.with_mcp else [])
+    return rules
+
+
 def merge_permissions(settings: dict, wanted: list[str]) -> None:
-    ours = set(READ_PERMISSIONS + WRITE_PERMISSIONS)
+    ours = set(ALL_PERMISSIONS)
     permissions = settings.get("permissions", {})
     allow = [rule for rule in permissions.get("allow", []) if rule not in ours] + wanted
     if allow:
@@ -451,8 +488,7 @@ def install(project: Path, options: argparse.Namespace) -> Plan:
     merge_session_start(settings, {"matcher": HOOK_MATCHER, "hooks": [{
         "type": "command", "command": hook_argv[0], "args": hook_argv[1:], "timeout": 30,
         "statusMessage": HOOK_STATUS}]} if options.claude and options.hook else None)
-    merge_permissions(settings, (READ_PERMISSIONS + (WRITE_PERMISSIONS if options.allow_writes else []))
-                      if options.claude else [])
+    merge_permissions(settings, wanted_permissions(options))
     write_settings(plan, local, settings)
 
     mcp_json = project / ".mcp.json"
@@ -549,7 +585,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-hook", dest="hook", action="store_false",
                         help="Do not add the session-start hook that puts the KB orientation in context")
     parser.add_argument("--allow-writes", action="store_true",
-                        help="Let Claude Code run KB writes without asking (reads are always allowed)")
+                        help="Let Claude Code run KB writes without asking, as commands and, with --with-mcp, as "
+                             "MCP tools (reads are always allowed)")
     parser.add_argument("--with-mcp", action="store_true",
                         help="Also add the MCP server, in a private virtual environment (uv or pip, network once)")
     parser.add_argument("--dry-run", action="store_true", help="Show what would change without changing anything")
