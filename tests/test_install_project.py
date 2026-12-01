@@ -99,6 +99,14 @@ class InstallProjectTests(unittest.TestCase):
                 text = skill.read_text("utf-8")
                 self.assertRegex(text, rf"^---\nname: {name}\n")
                 self.assertIn("installed for the command line", text)
+                if name == "fist-kb":
+                    inline = "sh .fist-kb/fist-kb read '{\"ids\":[\"DEC-0001\"]}'"
+                    if folder == ".claude/skills":  # Claude Code prompts on JSON in a command: request files.
+                        self.assertIn("`sh .fist-kb/fist-kb read @.fist-kb/requests/NAME.json`", text)
+                        self.assertNotIn(inline, text)
+                    else:  # Codex prompts on every new file without its sandbox: JSON inline.
+                        self.assertIn(inline, text)
+                        self.assertIn("`sh .fist-kb/fist-kb write 'REQUEST'`", text)
                 for link in re.findall(r"\]\(([^)#]+\.md)", text):
                     self.assertTrue((skill.parent / link).resolve().is_file(), f"{skill}: broken link {link}")
         for path in files(self.project):
@@ -131,6 +139,12 @@ class InstallProjectTests(unittest.TestCase):
         code, value = self.cli("read", "@.fist-kb/requests/find.json")
         self.assertEqual((code, value["matches"]), (0, 1), value)
         self.assertEqual(list(requests.iterdir()), [])
+        # Codex passes the request inline, with apostrophes escaped in the JSON so single quotes need no escaping.
+        code, value = self.cli("write", '{"by":"installer test","changes":[{"new":{"kind":"observed_fact",'
+                               '"title":"Inline","statement":"Codex\\u0027s inline request."}}]}')
+        self.assertEqual((code, value["outcome"]), (0, "committed"), value)
+        code, value = self.cli("read", '{"query":"Codex\\u0027s inline"}')
+        self.assertEqual((code, value["matches"]), (0, 1), value)
         (self.project / "keep.json").write_text('{"query": "wrapper"}', "utf-8")
         code, value = self.cli("read", "@keep.json")
         self.assertEqual(code, 0, value)

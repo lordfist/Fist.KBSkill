@@ -164,14 +164,32 @@ PREAMBLE = """
 > | --- | --- |
 > | `kb_status(project, verify_runtime=true)` | `sh .fist-kb/fist-kb setup-status`; to verify the runtime, also `sh .fist-kb/fist-kb admin verify-tools` |
 > | `kb_setup(project, mode, folder, replace?, allow_separate_store?, by?)` | `sh .fist-kb/fist-kb setup --mode create\\|existing\\|migrate --folder DIR [--replace] [--allow-separate-store] [--by NAME]` |
-> | `kb_read(request)` | `sh .fist-kb/fist-kb read @.fist-kb/requests/NAME.json`; for the orientation (`{}`) just `sh .fist-kb/fist-kb read` |
+"""
+# How requests travel differs by host. Claude Code asks for approval when JSON appears in a Bash command, so its
+# skill writes request files. Codex matches its prefix rule on a single-quoted JSON argument, but creating a file
+# asks for approval every time when its sandbox cannot start (as on Ubuntu with restricted user namespaces).
+REQUEST_FILE = """`.fist-kb/requests/NAME.json` (a short name not used before in this session), then run the command with
+> `@.fist-kb/requests/NAME.json`; the command deletes that file after it has run."""
+REQUESTS = {
+    ".claude/skills": """> | `kb_read(request)` | `sh .fist-kb/fist-kb read @.fist-kb/requests/NAME.json`; for the orientation (`{}`) just `sh .fist-kb/fist-kb read` |
 > | `kb_write(request)` | `sh .fist-kb/fist-kb write @.fist-kb/requests/NAME.json` |
 >
 > Pass request JSON in a file, never in the command itself. Write the request with your file tool to a new file
-> `.fist-kb/requests/NAME.json` (a short name not used before in this session), then run the command with
-> `@.fist-kb/requests/NAME.json`; the command deletes that file after it has run. JSON in the command line (a
+> """ + REQUEST_FILE + """ JSON in the command line (a
 > heredoc, a pipe or a quoted argument) can make the host ask for approval even where the project allows the
-> command. In Windows PowerShell or cmd use `.fist-kb\\fist-kb.cmd` in place of `sh .fist-kb/fist-kb`. There is no
+> command. In Windows PowerShell or cmd use `.fist-kb\\fist-kb.cmd` in place of `sh .fist-kb/fist-kb`.""",
+    ".agents/skills": """> | `kb_read(request)` | `sh .fist-kb/fist-kb read 'REQUEST'`; for the orientation (`{}`) just `sh .fist-kb/fist-kb read` |
+> | `kb_write(request)` | `sh .fist-kb/fist-kb write 'REQUEST'` |
+>
+> Pass the request JSON as one argument in single quotes, on one line, for example
+> `sh .fist-kb/fist-kb read '{"ids":["DEC-0001"]}'`. Write every apostrophe inside the JSON as `\\u0027` (for
+> example `"don\\u0027t"`), so the argument never needs shell escaping. Do not use a heredoc, a pipe or a request
+> file here: the command as shown runs without a prompt, while writing a file can ask the user for approval
+> every time. In Windows PowerShell or cmd, which change quotes in arguments, use `.fist-kb\\fist-kb.cmd` in place
+> of `sh .fist-kb/fist-kb` and pass the request as a file instead: write it with your file tool to a new file
+> """ + REQUEST_FILE,
+}
+PREAMBLE_TAIL = """ There is no
 > folder picker here: ask the user for the folder and pass `--folder`. Each command prints one JSON result; a
 > non-zero exit code means it was refused or failed, and the JSON says why.
 >
@@ -203,8 +221,8 @@ def dependencies() -> list[str]:
     return tomllib.loads((SOURCE / "pyproject.toml").read_text("utf-8"))["project"]["dependencies"]
 
 
-def installed_skill(text: str, name: str, mcp: bool) -> str:
-    """The packaged skill for command-line use: renamed, CLI preamble after its frontmatter, links re-pointed."""
+def installed_skill(text: str, name: str, mcp: bool, folder: str) -> str:
+    """The packaged skill for command-line use: renamed, host's CLI preamble after its frontmatter, links re-pointed."""
     if not text.startswith("---\n"):
         raise InstallError(f"Skill {name} has no frontmatter.")
     end = text.index("\n---\n", 4) + 5
@@ -213,7 +231,7 @@ def installed_skill(text: str, name: str, mcp: bool) -> str:
     for source, target in SKILLS.items():
         body = body.replace(f"](../{source}/SKILL.md", f"](../{target}/SKILL.md")
     body = body.replace("](../../docs/", f"](../../../{HOME}/docs/")
-    return front + (MCP_LEAD if mcp else CLI_LEAD) + PREAMBLE + body
+    return front + (MCP_LEAD if mcp else CLI_LEAD) + PREAMBLE + REQUESTS[folder] + PREAMBLE_TAIL + body
 
 
 def tree(source: Path) -> dict[str, bytes]:
@@ -465,13 +483,12 @@ def install(project: Path, options: argparse.Namespace) -> Plan:
     plan.write(home / ".gitignore", GITIGNORE.encode("utf-8"))
     plan.write(home / "python-path", (str(python) + "\n").encode("utf-8"))
 
-    skills = {target: installed_skill((SOURCE / "skills" / source / "SKILL.md").read_text("utf-8"), target,
-                                      options.with_mcp)
-              for source, target in SKILLS.items()}
     folders = ([".claude/skills"] if options.claude else []) + ([".agents/skills"] if options.codex else [])
     for folder in (".claude/skills", ".agents/skills"):
-        for name, text in skills.items():
+        for source, name in SKILLS.items():
             if folder in folders:
+                text = installed_skill((SOURCE / "skills" / source / "SKILL.md").read_text("utf-8"), name,
+                                       options.with_mcp, folder)
                 plan.sync_tree(project / folder / name, {"SKILL.md": text.encode("utf-8")})
             else:
                 plan.remove(project / folder / name)
