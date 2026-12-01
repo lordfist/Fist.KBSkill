@@ -76,10 +76,13 @@ def _write(request: Any, progress: dict[str, Any]) -> dict[str, Any]:
                       files=tools.get("files", []))
     state = store.load_state()
     store.require_valid(state)
-    actor = request.get("by") or os.environ.get("KB_ACTOR", "")
+    # For now the writer is the host's KB_ACTOR or the KB owner; a request's "by" is accepted but not used.
+    actor = os.environ.get("KB_ACTOR", "") or state.core.get("owner", "") or owner_being_set(request.get("changes"))
     if not isinstance(actor, str) or not actor.strip() or utf8_len(actor) > LIMITS["origin_value"]:
-        raise KBError("actor_required", "the writer is not named",
-                      "Pass \"by\" (your agent name) or let the host set KB_ACTOR.")
+        raise KBError("actor_required", "this KB has no owner to record as the writer",
+                      "Ask the user who owns this KB, then set it in a write: "
+                      "{\"changes\": [{\"core\": {\"owner\": \"<their answer>\"}}]}. Nothing else can be written "
+                      "until an owner is set (or the host sets KB_ACTOR).")
     if request.get("confirm") is not None:
         return confirm_preview(state, request, actor, progress)
     request_id = request.get("request_id")
@@ -114,6 +117,15 @@ def _write(request: Any, progress: dict[str, Any]) -> dict[str, Any]:
     if request.get("preview"):
         return store_preview(state, builder, changes, actor, at, note, request_id)
     return publish(state, builder, progress)
+
+
+def owner_being_set(changes: Any) -> str:
+    """The owner a write sets, so the write that first names an owner is recorded under that owner."""
+    for change in changes if isinstance(changes, list) else []:
+        body = change.get("core") if isinstance(change, dict) else None
+        if isinstance(body, dict) and isinstance(body.get("owner"), str) and body["owner"].strip():
+            return body["owner"]
+    return ""
 
 
 def request_digest(changes: Any, note: Any, actor: str) -> str:

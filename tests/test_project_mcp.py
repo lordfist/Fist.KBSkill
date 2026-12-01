@@ -27,7 +27,7 @@ class ProjectMcpTests(unittest.IsolatedAsyncioTestCase):
 
     @asynccontextmanager
     async def connection(self):
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "KB_ACTOR": "Synthetic regression",
                "FIST_KB_ROOT": str(self.area / "must-not-use-global-kb")}
         plugin = os.environ.get("FIST_KB_TEST_PROJECT_PLUGIN")
         if plugin:

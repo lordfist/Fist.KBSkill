@@ -260,7 +260,7 @@ class PublicCliTests(unittest.TestCase):
     def test_two_roots_and_unrelated_working_directory_stay_isolated(self):
         other = self.area / "Second project"
         other.mkdir()
-        self.command("init", other)
+        self.command("init", other, "--owner", "Tester")
         other_kb = other / "KnowledgeBase"
         self.write({"changes": [new(statement="Project alpha only")]})
         self.write({"changes": [new(statement="Project beta only")]}, root=other_kb)

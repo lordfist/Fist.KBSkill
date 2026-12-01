@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import venv
 
 from fist_kb.api import KnowledgeBase
@@ -47,6 +48,10 @@ class SessionContextTests(unittest.TestCase):
         for name in ("CLAUDE_PROJECT_DIR", "FIST_KB_ROOT"):
             self.env.pop(name, None)
         self.env["PYTHONDONTWRITEBYTECODE"] = "1"
+        self.env["KB_ACTOR"] = "Synthetic regression"
+        actor = patch.dict(os.environ, {"KB_ACTOR": "Synthetic regression"})  # in-process writes read os.environ
+        actor.start()
+        self.addCleanup(actor.stop)
 
     def core(self):
         """The stored core as orientation shows it: everything but the state-file hashes."""

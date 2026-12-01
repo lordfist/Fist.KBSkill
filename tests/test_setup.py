@@ -20,6 +20,9 @@ STATE = ("core.json", "records.jsonl", "journal.jsonl", "sources.json")
 
 class SetupTests(unittest.TestCase):
     def setUp(self):
+        actor = patch.dict(os.environ, {"KB_ACTOR": "regression"})  # the host names the writer
+        actor.start()
+        self.addCleanup(actor.stop)
         self.fixture = tempfile.TemporaryDirectory(prefix="setup-", dir=os.environ.get("FIST_KB_TEST_TMP"))
         self.addCleanup(self.fixture.cleanup)
         self.area = Path(self.fixture.name).resolve()

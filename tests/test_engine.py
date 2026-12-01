@@ -28,7 +28,7 @@ def temporary_parent() -> Path:
 
 
 class KB:
-    def __init__(self, test: unittest.TestCase, init: bool = True):
+    def __init__(self, test: unittest.TestCase, init: bool = True, owner: str = "Owner"):
         temp = tempfile.TemporaryDirectory(prefix="fist-kb-engine-", dir=temporary_parent())
         test.addCleanup(self._cleanup, temp)
         self.root = Path(temp.name) / "root"
@@ -39,7 +39,7 @@ class KB:
         self.env.pop("FIST_KB_ROOT", None)
         self.seen: int | None = None
         if init:
-            result = self.run("init", self.root, "--purpose", "Synthetic test KB", "--owner", "Owner")
+            result = self.run("init", self.root, "--purpose", "Synthetic test KB", "--owner", owner)
             assert result["ok"], result
             self.seen = 1
         else:
@@ -189,8 +189,29 @@ class OperationsTest(unittest.TestCase):
         self.assertIn("log entry", hint)
         unchanged = kb.write({"changes": [{"set": {"id": "FACT-0001", "fields": {"title": "A fact"}}}]})
         self.assertEqual(unchanged["error"]["code"], "no_change")
-        self.assertEqual(kb.write({"changes": [{"log": {"id": "FACT-0001", "text": "x"}}]}, env={
-            k: v for k, v in kb.env.items() if k != "KB_ACTOR"})["error"]["code"], "actor_required")
+
+    def test_writer_is_kb_actor_then_owner(self):
+        kb = KB(self)
+        no_actor = {k: v for k, v in kb.env.items() if k != "KB_ACTOR"}
+        journal = lambda store: json.loads((store.kb / "journal.jsonl").read_text("utf-8").splitlines()[-1])
+        cases = [({"by": "Ignored"}, kb.env, "test"), ({"by": "Ignored"}, no_actor, "Owner"), ({}, no_actor, "Owner")]
+        for n, (extra, env, writer) in enumerate(cases, 1):
+            result = kb.write({"changes": [new("observed_fact", f"Fact {n}", "Observed.")], **extra}, env=env)
+            self.assertTrue(result["ok"], result)
+            rows = [json.loads(line) for line in (kb.kb / "records.jsonl").read_text("utf-8").splitlines()]
+            self.assertEqual(rows[-1]["created_by"], writer)
+            self.assertEqual(journal(kb)["by"], writer)
+        ownerless = KB(self, owner="")
+        no_actor = {k: v for k, v in ownerless.env.items() if k != "KB_ACTOR"}
+        before = ownerless.state_bytes()
+        refused = ownerless.write({"by": "Ignored", "changes": [new("observed_fact", "A fact", "Observed.")]},
+                                  env=no_actor)["error"]
+        self.assertEqual(refused["code"], "actor_required")
+        self.assertIn("owner", refused["hint"])
+        self.assertEqual(before, ownerless.state_bytes())
+        named = ownerless.write({"changes": [{"core": {"owner": "New owner"}}]}, env=no_actor)
+        self.assertTrue(named["ok"], named)
+        self.assertEqual(journal(ownerless)["by"], "New owner")
 
 
 class NoSilentLossTest(unittest.TestCase):

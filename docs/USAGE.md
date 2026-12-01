@@ -141,7 +141,7 @@ Preserve facts, owner decisions, source claims, inferences, assumptions, recomme
 | `source` | `{"source": {"ref": "s", "locator": {"type": "file", "path": "/absolute/path/to/project/data.csv"}, "title": "..."}}` | Registers a source (the tool hashes a file); cite it as `"$s"` |
 | `source` (revision) | `{"source": {"ref": "s2", "revises": "SRC-0001", "reason": "...", "record_ids": ["DEC-0003"], "git_commit": "FULL_COMMIT"}}` or `history_unavailable_reason` instead of `git_commit` | After an authorized edit of a registered file: a new version at the same path with the current hash; the old version keeps its identity and records the supersession |
 
-All operations in one call commit together as one revision, or none do. `by` names the writer; the CLI also reads `KB_ACTOR`.
+All operations in one call commit together as one revision, or none do. The writer is the host's `KB_ACTOR`, else the KB's `owner`; a request's `by` is accepted but not used for now. A KB with neither refuses writes until a write sets its owner (`{"core": {"owner": "..."}}`), which is recorded under that owner.
 
 **Revisions.** Additive operations (`new`, `log`, `add`, `source`) need no revision. Replacing operations (`set`, `remove`, `restore`, `status`, `core`) need `expect_revision`, the revision of the read or write result the change is based on, never simply the latest. A target record (or core field) changed after that revision is refused as `stale_target` with what changed; unrelated writes since then do not block.
 
@@ -240,7 +240,7 @@ Errors come as `{"ok": false, "outcome": "not_written", "error": {"code", "messa
 | `revision_required`, `stale_target` | Pass the revision your change is based on; re-read the changed target |
 | `request_id_conflict` | That `request_id` was committed with different content |
 | `preview_unknown`, `preview_stale`, `preview_mismatch` | Preview again |
-| `actor_required` | Name the writer (`by` or `KB_ACTOR`) |
+| `actor_required` | Set the KB's `owner` (ask the user), or have the host set `KB_ACTOR` |
 | `tools_unverified` | Installed package files differ from the package manifest; writes are refused until the reviewed package is reinstalled |
 | `revision_changed` | The KB changed between pages; read again |
 | `concurrent_write` | Another writer changed the KB during this write; nothing was written |

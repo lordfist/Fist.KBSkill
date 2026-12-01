@@ -19,6 +19,9 @@ STATE = ("core.json", "records.jsonl", "journal.jsonl", "sources.json")
 
 class RuntimeReviewTests(unittest.TestCase):
     def setUp(self):
+        actor = patch.dict(os.environ, {"KB_ACTOR": "regression"})  # the host names the writer
+        actor.start()
+        self.addCleanup(actor.stop)
         fixture = tempfile.TemporaryDirectory(prefix="runtime-review-", dir=os.environ.get("FIST_KB_TEST_TMP"))
         self.area = Path(fixture.name).resolve()
         def cleanup():

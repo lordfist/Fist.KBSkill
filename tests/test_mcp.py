@@ -35,8 +35,11 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         self.kb = self.project / "KnowledgeBase"
 
     @asynccontextmanager
-    async def session(self):
+    async def session(self, actor: str | None = None):
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        env.pop("KB_ACTOR", None)
+        if actor:
+            env["KB_ACTOR"] = actor  # the host names the writer; this test KB has no owner
         plugin_root = os.environ.get("FIST_KB_TEST_PLUGIN")
         if plugin_root:
             plugin = Path(plugin_root).resolve(strict=True)
@@ -59,7 +62,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         return {name: hashlib.sha256((self.kb / name).read_bytes()).hexdigest() for name in STATE}
 
     async def test_tools_write_with_echo_preview_and_new_session_recovery(self):
-        async with self.session() as session:
+        async with self.session(actor="MCP example") as session:
             tools = (await session.list_tools()).tools
             self.assertEqual({t.name for t in tools}, {"kb_status", "kb_setup", "kb_read", "kb_write"})
             by_name = {t.name: t for t in tools}
@@ -90,7 +93,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(refused.isError)
             self.assertEqual(refused.structuredContent["error"]["code"], "revision_required")
             self.assertEqual(after, self.canonical())
-        async with self.session() as recovered:
+        async with self.session(actor="MCP example") as recovered:
             found = await recovered.call_tool("kb_read", {"request": {"query": "blue"}})
             self.assertFalse(found.isError, found)
             self.assertEqual(found.structuredContent["results"][0]["id"], "DEC-0001")

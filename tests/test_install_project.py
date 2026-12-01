@@ -45,7 +45,8 @@ class InstallProjectTests(unittest.TestCase):
         # Any write to the user's home folder would land here and fail the checks.
         self.env.update(HOME=str(self.home), USERPROFILE=str(self.home), CODEX_HOME=str(self.home / ".codex"),
                         XDG_CONFIG_HOME=str(self.home / ".config"), XDG_DATA_HOME=str(self.home / ".local/share"),
-                        XDG_CACHE_HOME=str(self.home / ".cache"), PYTHONDONTWRITEBYTECODE="1")
+                        XDG_CACHE_HOME=str(self.home / ".cache"), PYTHONDONTWRITEBYTECODE="1",
+                        KB_ACTOR="installer test")
         self.user_settings = {"permissions": {"allow": ["Bash(ls:*)"]},
                               "hooks": {"SessionStart": [{"matcher": "startup",
                                                           "hooks": [{"type": "command", "command": "echo mine"}]}]}}
