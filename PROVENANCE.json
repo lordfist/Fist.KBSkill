@@ -74,6 +74,15 @@
         "Keep request-ID conflict advice consistent."
       ],
       "state_format_changed": false
+    },
+    {
+      "version": "0.4.2",
+      "changes": [
+        "Integrate the cross-platform launcher and project installer contributed by @dkdotmetrics in PR #1.",
+        "Add file ownership checks, cold preview handling and local Git privacy protections.",
+        "Preserve explicit writer attribution and the 0.4.1 knowledge format."
+      ],
+      "state_format_changed": false
     }
   ]
 }

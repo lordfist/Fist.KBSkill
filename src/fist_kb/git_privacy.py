@@ -1,0 +1,102 @@
+"""Local Git exclusions for an explicitly installed project. Never change the index."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+
+class GitPrivacy:
+    def __init__(self, directory: Path):
+        self.root = None
+        self.exclude = None
+        marker = next((p for p in (directory, *directory.parents) if (p / ".git").exists()), None)
+        if marker is None:
+            return
+        if not shutil.which("git"):
+            raise ValueError("Install Git or run setup outside this repository so private files can be protected.")
+        def git_path(*args: str) -> str:
+            run = subprocess.run(["git", "-C", str(marker), "rev-parse", *args],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8")
+            return run.stdout.rstrip("\r\n") if run.returncode == 0 else ""
+        root = git_path("--show-toplevel")
+        if not root or Path(root).resolve() != marker.resolve():
+            raise ValueError("Cannot verify the Git working tree for this project.")
+        self.root = marker.resolve()
+        target = git_path("--path-format=absolute", "--git-path", "info/exclude")
+        if not target:
+            raise ValueError("Cannot locate this repository's local Git exclusions.")
+        self.exclude = Path(target)
+
+    def tracked(self, path: Path) -> bool:
+        if self.root is None:
+            return False
+        run = subprocess.run(["git", "--literal-pathspecs", "-C", str(self.root), "ls-files", "-z", "--",
+                              path.relative_to(self.root).as_posix()], check=True, stdout=subprocess.PIPE)
+        return bool(run.stdout)
+
+    def update(self, path: Path, *, private: bool = True, directory: bool = False, preview: bool = False) -> None:
+        if self.root is None:
+            return
+        relative = path.relative_to(self.root).as_posix()
+        if relative == "." or any(c in relative for c in "\r\n"):
+            raise ValueError("Choose a KB subfolder whose path can be represented by a local Git exclusion.")
+        pattern = "/" + re.sub(r"([\\*?\[\] ])", r"\\\1", relative) + ("/" if directory else "")
+        block = ("# Fist KB local exclusion\n" + pattern + "\n").encode()
+        target = self.exclude
+        def content():
+            return target.read_bytes() if target.exists() else b""
+        def revised(old):
+            if private:
+                if block in old:
+                    return old
+                return old + (b"\n" if old and not old.endswith(b"\n") else b"") + block
+            return old.replace(block, b"")
+        current = content()
+        if preview or revised(current) == current:
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        lock = target.with_name(target.name + ".lock")
+        with lock.open("xb") as handle:
+            replaced = False
+            try:
+                old = content()
+                handle.write(revised(old))
+                handle.flush()
+                os.fsync(handle.fileno())
+                handle.close()
+                if content() != old:
+                    raise ValueError("Git exclusions changed concurrently; retry setup.")
+                os.replace(lock, target)
+                replaced = True
+            finally:
+                handle.close()
+                if not replaced:
+                    lock.unlink(missing_ok=True)
+
+    def require_ignored(self, path: Path) -> None:
+        if self.root is None:
+            return
+        result = subprocess.run(["git", "-C", str(self.root), "check-ignore", "-q", "--no-index", "--",
+                                 path.relative_to(self.root).as_posix()])
+        if result.returncode:
+            raise ValueError(f"Git does not ignore {path.name}. Check overriding .gitignore rules before setup.")
+
+    def protect_store(self, path: Path, *, shared: bool, preview: bool = False) -> None:
+        if not shared and self.tracked(path):
+            raise ValueError("The chosen KB already has tracked files. Use --share-kb for intentional sharing "
+                             "or choose a private location. The Git index was left intact.")
+        self.update(path, private=not shared, directory=True, preview=preview)
+        if not shared and not preview:
+            self.require_ignored(path / "records.jsonl")
+
+
+def protect_selected_store(project: Path, store: Path) -> None:
+    receipt = project / ".fist-kb" / "install.json"
+    if receipt.is_file():
+        state = json.loads(receipt.read_text("utf-8"))
+        if state.get("format") == 2:
+            GitPrivacy(store.parent).protect_store(store, shared=state["options"].get("share_kb", False))

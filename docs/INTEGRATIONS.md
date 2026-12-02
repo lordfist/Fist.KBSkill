@@ -1,10 +1,34 @@
 # Client integration
 
-The repository root is the shared Windows plugin. Both marketplace files point to it. The combined ZIP contains both client manifests, Python code, skills and documentation.
+The repository root is the shared plugin for Windows, macOS and Linux. Both marketplace files point to it. The combined ZIP contains both client manifests, Python code, skills and documentation.
 
-## Install from GitHub (Windows)
+## Install into one project
 
-Requires Git and the chosen client. The repository supplies both marketplace manifests; no separate source checkout is needed.
+`install.sh` (macOS, Linux) and `install.ps1` (Windows) find Python 3.11+ (`FIST_KB_PYTHON`, then `python3`/`python`, or the `py` launcher) or prepare a private one with uv in `PROJECT/.fist-kb/python`, downloading uv into `PROJECT/.fist-kb/bin` when it is not on PATH. They then run `scripts/install_project.py`, which uses only the standard library. Run from a checkout they use it; piped from GitHub they download `FIST_KB_REPO` (default `lordfist/Fist.KBSkill`) at `FIST_KB_REF` (default `main`). PowerShell is used only by `install.ps1`, never by the installed project.
+
+| Path | Content |
+| --- | --- |
+| `.fist-kb/fist_kb/`, `.fist-kb/docs/` | Byte-exact package copy (checked against its manifest after every install) and the referenced docs |
+| `.fist-kb/run.py`, `.fist-kb/fist-kb`, `.fist-kb/fist-kb.cmd` | Entry point and `sh`/`cmd` wrappers; KB commands get `--project` for this project automatically |
+| `.fist-kb/python-path`, `.fist-kb/install.json` | The interpreter used for the install; the installed version and options |
+| `.claude/skills/fist-kb*/`, `.agents/skills/fist-kb*/` | The working and setup skills, with a preamble that maps each tool to its command |
+| `.claude/settings.local.json` | SessionStart hook (exec form), permission to run reads and to write request files in `.fist-kb/requests/`, and with `--with-mcp` the read tools; `--allow-writes` adds writes (command and MCP tool) |
+| `.codex/hooks.json` | SessionStart hook; Codex runs it in a trusted project after review in `/hooks` |
+| `.mcp.json`, `.codex/config.toml`, `.fist-kb/venv/` | Only with `--with-mcp`: the MCP server in a private environment (uv or pip, network once) |
+
+The installer checks managed payloads and host settings before applying changes. A first install refuses an existing file at a managed destination. Other files in the same folder are preserved. Reinstall uses file hashes in `.fist-kb/install.json` to detect user edits. Move an edited file aside if you want to replace it. Uninstall removes unchanged managed files and the entries the installer added. It keeps edited files, the KB, the selection, backups and reusable runtime caches under `.fist-kb/`. A project with an unrecognized development receipt must move its old installation aside first.
+
+For a detailed preview, run the script from a source checkout with Python 3.11+ and `--dry-run`. If a preview would require downloading source or an interpreter, it stops with an explanation. The normal cold install downloads a private Python.
+
+### Git privacy
+
+Inside a Git worktree the per-project installer adds local patterns to Git’s `info/exclude`. They protect the runtime, selection, selected data directory, and machine-specific settings generated for the enabled hosts. Setup also protects a newly chosen or migrated store. Local exclusions survive uninstall so remaining knowledge stays private. Git worktrees belonging to the same repository can share those exclusions. Each clone needs its own setup. When adding Git to a project later, rerun the installer.
+
+Use `--share-kb` to remove this installer’s exclusion for the selected data folder. The choice persists on reinstall. Use `--private-kb` to restore it. Existing Git rules still apply. The installer refuses a private KB already tracked by Git and refuses to insert machine paths into tracked host settings. Use a marketplace install if your team tracks its client configuration. No command untracks files or rewrites history.
+
+## Install from GitHub as a plugin
+
+Requires Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) on PATH and the chosen client. The repository supplies both marketplace manifests; no separate source checkout is needed.
 
 ### Claude Code
 
@@ -28,7 +52,7 @@ codex plugin add fist-kb@fist-kb-local
 
 The marketplace name is `fist-kb-local` for both clients, including when installed from GitHub.
 
-Start a new chat in the intended project, reload the client if prompted, and ask **“Set up Fist KB for this project.”** The shipped launcher uses `powershell.exe`; unchanged plugin installation is Windows-specific. Direct Python MCP on another platform is a separate integration.
+Start a new chat in the intended project, reload the client if prompted, and ask **“Set up Fist KB for this project.”** Both clients start the server and hook through `uv run ... scripts/launch.py`, the same on every platform. If uv is missing, the server cannot start; the setup skill then offers to install uv with the user's consent, or the per-project install, which needs no uv.
 
 ## Install a local checkout
 
@@ -88,13 +112,13 @@ This entry authorizes only the stated memory maintenance. It installs no agent r
 
 The plugin adds the selected project's KB orientation (the complete core, the current task, recent writes, an index and pinned records) to the agent's context when a session starts, resumes, is cleared and after compaction. It does not run on every turn. Claude Code loads `hooks/hooks.json` automatically. Codex loads `hooks/codex-hooks.json` through the manifests and runs it only after the user reviews and trusts the hook; OpenAI does not list plugins with lifecycle hooks in its public plugin directory.
 
-Both entries run `scripts/session-context.ps1`, which is read-only. It uses the runtime the MCP launcher already prepared, never installs or downloads anything, and exits quietly when that runtime does not exist yet. A project without `.fist-kb.json` gets no output; an unusable selection or a KB that still needs migration gets one line. Output stays within 6,000 bytes; a larger orientation is cut to its first page, marked as such, with its continue token. Like the launcher, the hook is Windows-only; on other platforms the Codex entry is a no-op. Codex does not document which shell runs a Windows hook command, so that command contains no shell variable syntax and the plugin root is read inside PowerShell; it was tested through `sh` and PowerShell 7, not yet through cmd or Windows PowerShell 5.1. The project is Claude Code's project directory, or for Codex the session's working directory, so start Codex in the folder that holds `.fist-kb.json`.
+Both entries run `scripts/launch.py session-context` through `uv run --offline`, which is read-only. It uses the runtime the MCP launcher already prepared, never installs or downloads anything, and exits quietly when that runtime does not exist yet. A project without `.fist-kb.json` gets no output; an unusable selection or a KB that still needs migration gets one line. Output stays within 6,000 bytes; a larger orientation is cut to its first page, marked as such, with its continue token. Codex does not document which shell runs a hook command, so its command contains no shell variable syntax and the plugin root (`PLUGIN_ROOT`) is read inside Python; it was tested through `sh`, not yet through cmd or PowerShell on Windows. If no Python 3.11+ is available to uv offline yet (before the server's first start), the hook reports a non-blocking error and adds nothing. The project is Claude Code's project directory, or for Codex the session's working directory, so start Codex in the folder that holds `.fist-kb.json`.
 
 To stop it, disable hooks in the host (Claude Code `disableAllHooks`, which affects all hooks) or leave the Codex hook untrusted. The skill then reads the orientation through `kb_read`.
 
 ## Runtime and tools
 
-`scripts/launch.ps1` privately prepares uv, tested Python 3.12.15 and locked dependencies when needed. It does not change the user's PATH or borrow a host virtual environment. Protocol output stays on stdout and diagnostics on stderr.
+`scripts/launch.py mcp` privately prepares tested Python 3.12.15 and locked dependencies through uv when needed, in the per-user data folder (`%LOCALAPPDATA%\FistKB\runtime` on Windows, `~/Library/Application Support/FistKB/runtime` on macOS, `$XDG_DATA_HOME/FistKB/runtime` or `~/.local/share/FistKB/runtime` on Linux; `FIST_KB_RUNTIME_DIR` overrides it). It does not change the user's PATH or borrow a host virtual environment. Protocol output stays on stdout and diagnostics on stderr.
 
 Project mode ignores inherited `FIST_KB_ROOT` and exposes:
 
@@ -116,7 +140,7 @@ uv run --locked fist-kb --kb /absolute/project/KnowledgeBase mcp
 
 In project mode, pass the project on every knowledge call. In fixed mode, omit it: `kb_status` reports the same fixed KB used by all reads/writes, and supplying a project is rejected. `kb_setup` rejects fixed-mode changes without touching project selections. Configure a different connection explicitly to switch the fixed root.
 
-Direct Python MCP can be configured on other Python platforms; the shipped desktop launcher and picker are Windows-only. On a host without a picker, supply the folder in chat. There is no HTTP daemon and no published PyPI package assumed by these examples.
+The folder picker is a tkinter dialog opened in a child process when a desktop session is available. On a host without one, supply the folder in chat. There is no HTTP daemon and no published PyPI package assumed by these examples.
 
 ## Check an installation
 

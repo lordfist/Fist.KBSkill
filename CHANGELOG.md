@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.2
+
+- Install into one project with `install.sh` or `install.ps1`. The project-local CLI, skills and hooks use the selected KB. Add `--with-mcp` for MCP access. The CLI also accepts `--project DIR`.
+- Both marketplaces launch the plugin through Python and require `uv` on PATH. The desktop folder picker uses tkinter and accepts a folder supplied in chat when a graphical picker is unavailable.
+- The installer checks ownership and content before it replaces files and preserves unrelated files and user edits. Git installations protect the selected KB and machine-specific files with local exclusions. Use `--share-kb` for intentionally shared knowledge.
+- A dry run uses a local checkout and an existing Python interpreter. Cold previews stop before downloading dependencies or modifying project files.
+- 0.4.1 KBs retain their data format and explicit writer attribution. The host can supply `KB_ACTOR` for requests that omit `by`.
+
 ## 0.4.1
 
 - Return a log entry's supplied origin in write echoes and reads, including oversized log entries split across pages.

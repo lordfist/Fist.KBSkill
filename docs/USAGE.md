@@ -25,6 +25,13 @@ fist-kb --kb /absolute/path/to/project/KnowledgeBase admin validate
 
 Initialization creates `KnowledgeBase` and refuses an existing KB. The KB is bound to its parent folder (`core.binding.root`): a copied or moved KB refuses to load instead of silently rebinding. For project evidence, put the KB directly under the actual project root. A separate store has its own parent as the evidence boundary; setup requires explicit acknowledgement and never expands source access. It does not import conversations. `FIST_KB_ROOT` can supply the same path when `--kb` is omitted; it names the KB directory, not its parent.
 
+A project with a saved selection (`.fist-kb.json`, written by `fist-kb setup` or `kb_setup`) can be named instead of its KB. `--project` goes before the command, accepts a relative path, works for `read`, `write`, `admin`, `prepare` and `guest`, and ignores `FIST_KB_ROOT`, like the project-mode MCP server:
+
+```text
+fist-kb setup /absolute/path/to/project --mode create --folder /absolute/path/to/project
+fist-kb --project . read '{"topic": "startup_checks"}'
+```
+
 | File | Purpose |
 | --- | --- |
 | `core.json` | Orientation (purpose, owner, current task, pins, routes), revision and the hashes of the other state files. Written last: the commit marker. |
@@ -56,7 +63,7 @@ Every record keeps its ID. Known fields map to the new fields; tags and routes b
 
 ### Session-start hook
 
-The Windows plugin runs `scripts/session-context.ps1` when a session starts, resumes, is cleared and after compaction (Claude Code `hooks/hooks.json`; Codex `hooks/codex-hooks.json`, after the user trusts it). It reads the project's `.fist-kb.json` and prints the orientation with the project, KB root and revision. Hosts add that text to the model context. It only reads, prints nothing for a project without a selection, and one line for an unusable selection or a KB that still needs migration. Output stays within 6,000 bytes, below both hosts' hook-output caps: the hook asks for a smaller orientation page when needed and, if that page is not complete, says so and includes its continue token. The hook uses the runtime the MCP launcher prepared and never downloads anything, so it adds nothing until the server has started once. The same text is available from the CLI:
+The plugin runs `scripts/launch.py session-context` when a session starts, resumes, is cleared and after compaction (Claude Code `hooks/hooks.json`; Codex `hooks/codex-hooks.json`, after the user trusts it). It reads the project's `.fist-kb.json` and prints the orientation with the project, KB root and revision. Hosts add that text to the model context. It only reads, prints nothing for a project without a selection, and one line for an unusable selection or a KB that still needs migration. Output stays within 6,000 bytes, below both hosts' hook-output caps: the hook asks for a smaller orientation page when needed and, if that page is not complete, says so and includes its continue token. The hook uses the runtime the MCP launcher prepared and never downloads anything, so it adds nothing until the server has started once. The same text is available from the CLI:
 
 ```text
 fist-kb session-context --project /absolute/path/to/project

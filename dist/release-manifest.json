@@ -1,16 +1,16 @@
 {
   "format": 2,
   "name": "Fist KB",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "runtime_bundled": false,
   "files": {
-    "fist-kb-0.4.1.zip": {
-      "bytes": 174801,
-      "sha256": "37181FA61D344D06EBD63AD2EB47A44869C88488FB4607A5ABC2214A70606B00"
+    "fist-kb-0.4.2.zip": {
+      "bytes": 199514,
+      "sha256": "FE8FA19489C9EA0EA00C7E8CC413B7224323986BA8C5C7FC11EA0CF19E2C9A17"
     },
-    "fist_llm_kb-0.4.1-py3-none-any.whl": {
-      "bytes": 88274,
-      "sha256": "14D7D64E048E4D3D948FBD09AE1F245D49EA33B348356D5CD1770C16747ED394"
+    "fist_llm_kb-0.4.2-py3-none-any.whl": {
+      "bytes": 91675,
+      "sha256": "C56FCAB09B5BB486C7898B1E7701400D4FAE3225D37B47FC8F49510BD39F6863"
     }
   }
 }

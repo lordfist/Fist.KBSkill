@@ -53,6 +53,13 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(list(self.project.iterdir()), [])
         self.assertEqual(list(self.storage.iterdir()), [])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "a desktop session elsewhere would open a real dialog")
+    def test_without_a_desktop_the_picker_asks_for_the_folder_in_chat(self):
+        headless = {key: value for key, value in os.environ.items() if key not in {"DISPLAY", "WAYLAND_DISPLAY"}}
+        with patch.dict(os.environ, headless, clear=True), self.assertRaisesRegex(ValueError, "Supply the folder in chat"):
+            configure(self.project, "create")
+        self.assertEqual(list(self.project.iterdir()), [])
+
     def test_two_projects_keep_distinct_selections_and_switch_is_explicit(self):
         second = self.area / "second"
         second.mkdir()

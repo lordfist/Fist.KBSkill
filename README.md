@@ -4,9 +4,13 @@
 
 Fist KB helps agents remember the decisions, facts and context that matter across sessions. It focuses on a simple job: keeping useful knowledge organised and making it easy to find when it is needed. Knowledge lives in readable local files, with a small set of tools for saving, finding and updating it.
 
-## Install (Windows)
+## What's new in 0.4.2
 
-Requires Git and Claude Code or the Codex CLI on Windows. First launch needs internet access to prepare the private Python runtime and dependencies through uv.
+You can now install Fist KB into a single project, use it from the command line, and add MCP if you need it. The marketplace plugin uses the same Python launcher on Windows, Linux and macOS. **Upgrading the plugin from 0.4.1 requires `uv` on your client’s PATH.** Your existing 0.4.1 KB can be used directly, with the same data format, project selection and writer attribution. [Changelog](CHANGELOG.md)
+
+## Install as a plugin
+
+Install once and the plugin is available in every project. Requires Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) on PATH, and Claude Code or the Codex CLI. First launch needs internet access to prepare the private Python runtime and dependencies through uv.
 
 ### Claude Code
 
@@ -28,7 +32,25 @@ codex plugin marketplace add lordfist/Fist.KBSkill
 codex plugin add fist-kb@fist-kb-local
 ```
 
-### Choose your KB folder
+## Or install into one project
+
+Run the command for your platform in the project folder. This installs the CLI, skills and session hooks for Claude Code and Codex.
+
+```text
+# macOS / Linux
+curl -LsSf https://raw.githubusercontent.com/lordfist/Fist.KBSkill/main/install.sh | sh
+
+# Windows (PowerShell)
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/lordfist/Fist.KBSkill/main/install.ps1)))
+```
+
+From a checkout, run `sh install.sh /path/to/project` or `.\install.ps1 C:\path\to\project`. The installer uses Python 3.11+ if one is available; otherwise it prepares a private Python with uv inside the project.
+
+Use `sh .fist-kb/fist-kb read` or `.\.fist-kb\fist-kb.cmd read` on Windows once you have chosen your KB folder. Add `--with-mcp` to the installer for an MCP server. Codex requires project trust and hook review in `/hooks`.
+
+To preview, run the installer from a checkout with Python 3.11+ and `--dry-run`. Reinstall checks the files it owns. An edited skill or conflicting file is preserved and reported. `--uninstall` removes managed files and settings, keeping your knowledge, edits, backups and any downloaded runtime cache. [Installer options](docs/INTEGRATIONS.md#install-into-one-project)
+
+## Choose your KB folder
 
 Start a new chat in your project, reloading the client if prompted, and ask:
 
@@ -56,7 +78,7 @@ No model dependency or vector database is required. Agents explicitly choose wha
 
 Each project remembers its chosen KB in a small `.fist-kb.json` file. Different projects can use different knowledge bases, and the data stays separate from plugin installations and caches.
 
-Records are stored locally as JSON and JSONL. They can be inspected, backed up and kept alongside your project. Keep private knowledge out of public repositories.
+Records are local JSON and JSONL files you can inspect and back up. In a Git working tree, the per-project installer puts the selected KB and machine-specific files in Git’s local exclusions. Use `--share-kb` to allow intentional versioning of the selected knowledge, or `--private-kb` to restore the private default. Git continues to track files already in its index. Marketplace-only and standalone CLI users manage their own Git exclusions.
 
 ## CLI and development
 
@@ -74,7 +96,7 @@ uv run --locked python -m unittest discover -s tests -v
 uv run --locked python scripts/build_release.py
 ```
 
-The guided desktop launcher and folder picker currently support Windows. See [validation](VALIDATION.md) for the scope of testing.
+The plugin launcher uses Python and uv. When tkinter is available on a desktop, setup can open a folder picker. You can also give the agent the path directly. Version 0.4.2 was tested on Windows and Ubuntu under WSL. Native macOS testing is pending. [Validation results](VALIDATION.md)
 
 [Usage and data format](docs/USAGE.md) · [Client integration](docs/INTEGRATIONS.md)
 

@@ -1,5 +1,20 @@
 # Verification
 
+## 0.4.2 · 2026-12-02
+
+| Check | Result |
+| --- | --- |
+| Windows, Python 3.12.15 | Full discovery ran 97 tests. 96 passed and the headless desktop-picker case skipped. |
+| Ubuntu 26.04 under WSL, Python 3.14.4 | Full discovery ran 97 tests. All passed. |
+| Final installer regressions | 14 of 14 passed on each platform after adding install-failure rollback and retry coverage. These overlap the discovery runs. Cases cover file collisions, user edits, uninstall, Git exclusions, intentional sharing, tracked settings, cold preview, hooks and multiple writers. |
+| Windows marketplace installs from the local candidate | Claude Code 2.1.330 reported 0.4.2 and connected to its MCP server. Codex CLI 0.171.0-alpha.13.2 installed 0.4.2 and its app-server discovered all four KB tools. Both used disposable profiles. |
+| Distribution | Installed the wheel into a fresh environment, initialized a synthetic KB, and verified the runtime manifest. Installed the unpacked plugin ZIP into a project with spaces and a non-ASCII character, using Windows PowerShell 5.1 and PowerShell 7. Both completed a read and uninstall using the optional MCP installation. |
+| Cold install | Windows PowerShell and the native Linux shell installed a private Python, reused it on reinstall and completed uninstall. On Windows and Linux a cold dry run stopped before bootstrap and left the synthetic project untouched. |
+
+During PR qualification, an upgrade from the actual 0.4.1 launcher to the replacement launcher preserved every canonical file in a synthetic KB. Claude and Codex session-start checks delivered a known core value to local test endpoints. The 0.4.2 writer implementation has the same bytes as 0.4.1. A separate regression exercises two explicit writers, the host default and refusal when no writer is supplied.
+
+The release was qualified locally. Interactive folder selection on a Windows desktop and native macOS execution remain unverified. The Linux suite exercised the headless folder fallback.
+
 ## 0.4.1 - 2026-11-06
 
 Verified on Windows with Python 3.12.15. The production launcher and hook commands ran under Windows PowerShell; the hook regression also ran under PowerShell 7.
@@ -121,7 +136,7 @@ Tests use synthetic data and owned temporary directories, with cleanup verified.
 
 The full source suite ran on Python 3.12.14. The first-launch test downloaded and used managed CPython 3.12.15. Both used Windows, uv 0.13.5 and the locked MCP SDK 1.30.0. No interpreter is bundled.
 
-## Limits
+## Limits of the 0.2.x checks
 
 The current chat did not gain the newly installed plugin tools without a new chat/reload. A complete fresh-chat onboarding check remains for the actual Codex app. Claude Code host installation was not tested for the 0.2.0 baseline; the later GitHub installation check above covers 0.2.3 installation and tool startup, not interactive agent behaviour. Linux/macOS plugin launchers, optional PDF preparation and other Python versions were not qualified.
 
