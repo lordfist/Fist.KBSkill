@@ -19,9 +19,13 @@
       "bytes": 7148,
       "sha256": "A79187F94A3BA77410384DF5306E418A1D8F6D8736AAAFEC8CD921FE5A5AC73F"
     },
+    "_engine/kb-viewer.html": {
+      "bytes": 164342,
+      "sha256": "D09B7946BDA4C3F2F9ECBD190896779D03926CA0A892FC3F748D63E4E48F609F"
+    },
     "_engine/kb.py": {
-      "bytes": 6645,
-      "sha256": "A37A817F8783DDD053172A22E162F67A413A1D88BD71975FC3837171052A02BD"
+      "bytes": 6931,
+      "sha256": "E54305A1FED311A8393AEF329D32C9ED50EE932DAFA61DA1772CC49AD02740DD"
     },
     "_engine/kb_migrate.py": {
       "bytes": 27147,
@@ -38,6 +42,14 @@
     "_engine/kb_store.py": {
       "bytes": 33102,
       "sha256": "891C1384A333B810A90F38D3338BB6B6D3BFD1B4B5E8B8A56DE15B187CEAABC1"
+    },
+    "_engine/kb_viewer.py": {
+      "bytes": 6749,
+      "sha256": "A85C9295AD0908FBE72DB730FBAF3086FD654B3BAF4943A2455D0552C5510FE0"
+    },
+    "_engine/kb_viewer_server.py": {
+      "bytes": 7536,
+      "sha256": "0158ECBB8B18312D8F47F3CBA5F0196C69F1291AD2AE6DE60DDC0AF9AE00E782"
     },
     "_engine/kb_write.py": {
       "bytes": 48083,

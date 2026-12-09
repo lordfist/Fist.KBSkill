@@ -170,6 +170,26 @@ class InstallProjectTests(unittest.TestCase):
         self.assertEqual(list(self.project.rglob("__pycache__")), [])
         self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_viewer_option_waits_for_a_kb_then_turns_the_viewer_on(self):
+        value = self.installer("--with-viewer")
+        self.assertFalse(value["viewer"]["enabled"], value)
+        self.assertFalse((self.project / "KnowledgeBase").exists())
+        code, value = self.cli("setup", "--mode", "create", "--folder", ".")
+        self.assertEqual(code, 0, value)
+        value = self.installer("--with-viewer")
+        self.assertEqual(value["changes"], [])
+        self.assertTrue(value["viewer"]["enabled"], value)
+        kb = self.project / "KnowledgeBase"
+        launcher = "open-kb-viewer.cmd" if os.name == "nt" else "open-kb-viewer.sh"
+        self.assertEqual(Path(value["viewer"]["launcher"]), kb / launcher)
+        for name in ("kb-viewer.html", "kb-viewer-server.py", launcher):
+            self.assertTrue((kb / name).is_file(), name)
+        self.assertIn(sys.executable, (kb / launcher).read_text("utf-8"), "the Python running Fist KB is tried first")
+        self.installer("--uninstall")
+        self.assertTrue((kb / "kb-viewer.html").is_file(), "uninstall keeps the KB folder, viewer included")
+        self.assertEqual(list(self.project.rglob("__pycache__")), [])
+        self.assertEqual(list(self.home.iterdir()), [])
+
     def test_reinstall_changes_nothing_and_uninstall_keeps_knowledge_and_user_settings(self):
         self.add_user_settings()
         original_toml = (self.project / ".codex/config.toml").read_bytes()

@@ -3,6 +3,7 @@
     fist-kb --kb KB read  '{"query": "supplier csv"}'
     fist-kb --kb KB write @request.json        (or - for stdin)
     fist-kb --kb KB admin validate|verify-tools|init|migrate-v07|recover|export
+    fist-kb --kb KB admin viewer install|refresh|remove|status
 
 The public CLI runs this module in a child process with FIST_KB_ROOT naming the KB folder. The result is always
 one JSON object with "ok". Exit status: 0 when ok, 1 otherwise, 2 for a command-line usage error.
@@ -82,6 +83,9 @@ def admin(args: argparse.Namespace) -> dict[str, Any]:
             report["core_error"] = exc.payload()
         report["next"] = "Inspection only; nothing was changed. Report this to the owner before any write."
         return report
+    if args.command == "viewer":
+        from . import kb_viewer
+        return kb_viewer.command(args.action)
     state = store.load_state()
     if args.command == "validate":
         result = store.validate_state(state)
@@ -108,7 +112,8 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--pretty", action="store_true")
     admin_parser = sub.add_parser("admin")
     admin_parser.add_argument("command", choices=["validate", "verify-tools", "init", "migrate-v07", "recover",
-                                                       "export"])
+                                                       "export", "viewer"])
+    admin_parser.add_argument("action", nargs="?", help="viewer: install, refresh, remove or status")
     admin_parser.add_argument("--from", dest="source")
     admin_parser.add_argument("--deep", action="store_true", help="validate: also re-hash registered file sources")
     admin_parser.add_argument("--dry-run", action="store_true", help="migrate-v07: build and check in memory, write nothing")
