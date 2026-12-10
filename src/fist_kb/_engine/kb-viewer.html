@@ -1214,12 +1214,17 @@ function route() {
   if (view.startsWith("source/")) { params.set("open", view.slice(7)); view = "sources"; }
   current = { view, params };
   for (const a of document.querySelectorAll("#tabs a")) a.classList.toggle("on", a.dataset.view === view);
+  // A search box saves its text by redrawing the page; keep typing in the new box where the cursor was.
+  const typed = document.activeElement?.matches("#subbar input[type=search]") ? document.activeElement : null;
+  const caret = typed ? [typed.selectionStart, typed.selectionEnd] : null;
   const target = $("#view");
   target.replaceChildren();
   $("#subbar").replaceChildren();
   $("#tmbtn").setAttribute("aria-pressed", "false");
   tmToggle = null;
   (VIEWS[view] || VIEWS.overview)(target, params);
+  const box = caret && $("#subbar input[type=search]");
+  if (box) { box.focus(); box.setSelectionRange(...caret.map(n => Math.min(n ?? box.value.length, box.value.length))); }
   if (!params.get("open")) window.scrollTo(0, 0);
 }
 window.addEventListener("hashchange", route);
