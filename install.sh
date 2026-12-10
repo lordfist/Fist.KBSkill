@@ -5,7 +5,7 @@
 # From GitHub:      curl -LsSf https://raw.githubusercontent.com/lordfist/Fist.KBSkill/main/install.sh | sh -s -- [PROJECT] [options]
 #
 # PROJECT defaults to the current directory. Options are passed to scripts/install_project.py
-# (--with-mcp, --no-hook, --allow-writes, --dry-run, --uninstall, ...; see --help).
+# (--with-mcp, --with-viewer, --no-hook, --allow-writes, --dry-run, --uninstall, ...; see --help).
 # Uses Python 3.11+ from PATH (or FIST_KB_PYTHON). Without one, it prepares a private Python with uv inside
 # PROJECT/.fist-kb, downloading uv there first if uv is not on PATH. Nothing is installed outside the project.
 # FIST_KB_REPO (owner/name) and FIST_KB_REF (branch or tag) choose what is downloaded when not run from a checkout.

@@ -253,6 +253,7 @@ Errors come as `{"ok": false, "outcome": "not_written", "error": {"code", "messa
 | `v07_kb_requires_migration` | The selected KB uses the Fist KB 0.3.x layout; [migrate it once](#upgrade-a-kb-from-fist-kb-03x) |
 | `storage_scope_confirmation_required` | Setup needs the user's acceptance of a separate store's evidence boundary |
 | `invalid_request`, `invocation_failed`, `initialization_failed` | A tool or CLI argument is missing or invalid, or no KB is selected |
+| `viewer_not_installed`, `viewer_unavailable` | `admin viewer refresh` before `install`, or a package without the viewer |
 | `execution_timeout`, `launch_failed`, `invalid_tool_output` | The engine process did not finish or answer; a write may have completed, so read before sending anything again |
 
 ## Admin commands
@@ -266,8 +267,11 @@ Errors come as `{"ok": false, "outcome": "not_written", "error": {"code", "messa
 | `migrate-v07 --from OLD_KNOWLEDGEBASE --by NAME [--dry-run]` | Migrates a 0.3.x KB into this new, empty KB folder; `--dry-run` writes nothing |
 | `recover` | Inspection only: recorded and actual hashes, staging files |
 | `export` | The whole state as one JSON object |
+| `viewer install\|refresh\|remove\|status` | Optional read-only viewer: `install` puts `kb-viewer.html`, `kb-viewer-server.py` and a launcher for the system it runs on (`open-kb-viewer.cmd` on Windows, `open-kb-viewer.sh` elsewhere) into the KB folder. `refresh` brings them up to date and adds this system's launcher, `remove` deletes them; the KB state is never changed |
 
 `fist-kb init PROJECT` creates a KB; `admin init` is its engine step and is not needed directly.
+
+**Viewer.** Start it with the launcher in the KnowledgeBase folder: double-click `open-kb-viewer.cmd` on Windows, or run `sh KnowledgeBase/open-kb-viewer.sh` on Linux and macOS. It runs `kb-viewer-server.py` (standard library, any Python 3.8+; the Python that installed it is tried first, then `FIST_KB_PYTHON`, `python3`, `py` or `python`) and opens the page in the browser. The server serves only the KnowledgeBase folder, only to this computer (127.0.0.1), read-only, and runs until stopped with Ctrl+C or by closing its window; `--no-browser` prints the address instead and `--port N` picks the port. The page reads the KB's own files, so it always shows the current revision after a reload, and it checks prepared text against its recorded hash before showing it. A page opened straight from disk cannot read the files beside it; it then offers to open the KnowledgeBase folder in the browser instead. None of the viewer files holds KB content.
 
 ## Sources and existing KBs
 
