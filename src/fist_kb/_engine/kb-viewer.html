@@ -1813,7 +1813,8 @@ function recordDetail(id, terms) {
     el("div", { class: "head" }, statusMark(r), el("span", { class: "id" }, r.id), kindTag(r.kind), statusEl(r.status), newBadge(r),
       el("span", { style: "margin-left:auto" }, copy, " ", close)),
     el("h2", {}, ...highlight(r.title || "", terms)),
-    asList(r.topics).length ? el("div", { class: "topics" }, fieldValue("topics", r.topics, terms)) : null,
+    // Node.append writes null as the text "null", so an absent part is left out, not passed.
+    ...(asList(r.topics).length ? [el("div", { class: "topics" }, fieldValue("topics", r.topics, terms))] : []),
     ...keys.map(k => el("div", { class: "field" }, el("div", { class: "name" }, k.replace(/_/g, " ")), fieldValue(k, r[k], terms))));
   const links = (title, map) => map?.size ? el("div", { class: "field" }, el("div", { class: "name" }, `${title} (${map.size})`),
     el("div", { class: "chips-col" }, [...map.entries()].sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }))
