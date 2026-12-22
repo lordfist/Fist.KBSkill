@@ -135,6 +135,12 @@ set "FIST_KB_RUN=%~dp0run.py"
 set "FIST_KB_PY=%FIST_KB_PYTHON%"
 if not defined FIST_KB_PY if exist "%~dp0python-path" set /p FIST_KB_PY=<"%~dp0python-path"
 if defined FIST_KB_PY if exist "%FIST_KB_PY%" goto run
+rem cmd reads python-path in the console code page, which garbles a non-ASCII path. The installer's private Python
+rem is also recorded relative to this folder, in ASCII.
+set "FIST_KB_PY="
+if exist "%~dp0python\\.fist-kb-interpreter" set /p FIST_KB_PY=<"%~dp0python\\.fist-kb-interpreter"
+if defined FIST_KB_PY set "FIST_KB_PY=%~dp0python\\%FIST_KB_PY%"
+if defined FIST_KB_PY if exist "%FIST_KB_PY%" goto run
 where py >nul 2>nul
 if not errorlevel 1 (
     py -3 "%FIST_KB_RUN%" %*

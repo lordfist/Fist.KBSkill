@@ -1,5 +1,17 @@
 # Verification
 
+## 0.4.4 · 2026-12-22
+
+| Check | Result |
+| --- | --- |
+| Windows, Python 3.12.15 | All 104 tests ran, each in its own process. 103 passed and the headless desktop-picker case skipped. |
+| Ubuntu 26.04 under WSL, Python 3.14.4 | The same 104 tests. 102 passed; the new Windows-only case and the hook-command case, which needs uv, skipped. |
+| New regression | With the console on code page 852 and no Python on PATH, `install.ps1` prepares its private Python in a project path with `č`, and the installed command and viewer launcher use it. The test failed on the 0.4.3 installer, and again with only the installer fixed. |
+| Real installs | `install.ps1` under Windows PowerShell 5.1 with the real uv and Python download, in folders with Croatian letters, with Japanese characters and brackets, and with an ASCII name. Install, reinstall, setup, write, read and the viewer launcher worked in each. |
+| Knowledge engine | The read, write, store, migration, preparation and guest modules have the same bytes as 0.4.2. |
+
+Not checked: PowerShell 7 and a marketplace installation of 0.4.4. A Python outside the project whose own path has non-ASCII characters is still found only through `FIST_KB_PYTHON`, the `py` launcher or PATH.
+
 ## 0.4.3 · 2026-12-22
 
 | Check | Result |
@@ -12,7 +24,7 @@
 | Knowledge engine | The read, write, store, migration, preparation and guest modules have the same bytes as 0.4.2. |
 | Distribution | The wheel, in a fresh environment, created a synthetic KB, verified the runtime manifest and installed the viewer. The unpacked plugin ZIP installed into a project through Windows PowerShell, with an existing Python in a path with `č` and with a private Python in an ASCII path. |
 
-**Known issue, also in 0.4.2:** `install.ps1` can stop with "Unexpected bootstrap interpreter path" when the project path has non-ASCII characters, the console does not use UTF-8 and no Python 3.11+ is found. Setting `FIST_KB_PYTHON` to an existing Python avoids it.
+**Known issue, also in 0.4.2, fixed in 0.4.4:** `install.ps1` can stop with "Unexpected bootstrap interpreter path" when the project path has non-ASCII characters, the console does not use UTF-8 and no Python 3.11+ is found. Setting `FIST_KB_PYTHON` to an existing Python avoids it.
 
 Not checked: the viewer on macOS, in Safari or Firefox, and with very large KBs; double-clicking the launcher; a marketplace installation of 0.4.3.
 

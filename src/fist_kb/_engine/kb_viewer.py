@@ -54,6 +54,11 @@ set "FIST_KB_PY=%FIST_KB_PYTHON%"
 if defined FIST_KB_PY if exist "%FIST_KB_PY%" goto run
 set "FIST_KB_PY=@PYTHON@"
 if defined FIST_KB_PY if exist "%FIST_KB_PY%" goto run
+rem The private Python of a per-project install beside this folder, recorded as a relative ASCII path.
+set "FIST_KB_PY="
+if exist "%~dp0..\\.fist-kb\\python\\.fist-kb-interpreter" set /p FIST_KB_PY=<"%~dp0..\\.fist-kb\\python\\.fist-kb-interpreter"
+if defined FIST_KB_PY set "FIST_KB_PY=%~dp0..\\.fist-kb\\python\\%FIST_KB_PY%"
+if defined FIST_KB_PY if exist "%FIST_KB_PY%" goto run
 where py >nul 2>nul
 if errorlevel 1 goto python
 py -3 "%FIST_KB_VIEWER%" %*

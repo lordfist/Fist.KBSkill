@@ -333,6 +333,62 @@ class InstallProjectTests(unittest.TestCase):
                 self.assertEqual(files(self.project), {})
                 self.assertFalse((self.project / ".fist-kb").exists())
 
+    @unittest.skipUnless(os.name == "nt", "install.ps1 is the Windows installer")
+    def test_powershell_bootstrap_ignores_the_console_code_page(self):
+        import shutil
+        # A stand-in uv: "python install" puts a working interpreter where uv would, "python find" prints its path in
+        # UTF-8 as uv does. The console code page is set to one that garbles the project's non-ASCII name.
+        tools = self.area / "tools"
+        tools.mkdir()
+        (tools / "uv.cmd").write_text('@"%FAKE_UV_PYTHON%" -X utf8 "%~dp0fake_uv.py" %*\r\n', "ascii")
+        (tools / "fake_uv.py").write_text(
+            "import os, pathlib, shutil, sys, tempfile, venv\n"
+            "home = pathlib.Path(os.environ['UV_PYTHON_INSTALL_DIR']) / 'cpython-3.12.99-windows-x86_64-none'\n"
+            "if sys.argv[1:3] == ['python', 'install']:\n"
+            "    home.mkdir(parents=True)\n"
+            "    with tempfile.TemporaryDirectory() as made:\n"
+            "        venv.create(made, symlinks=False, with_pip=False)\n"
+            "        shutil.copy(pathlib.Path(made, 'Scripts', 'python.exe'), home)\n"
+            "        shutil.copy(pathlib.Path(made, 'pyvenv.cfg'), home)\n"
+            "else:\n"
+            "    print(home / 'python.exe')\n", "utf-8")
+        env = dict(self.env, PATH=os.pathsep.join([str(tools), str(Path(shutil.which("git")).parent),
+                                                   os.environ["SystemRoot"] + "\\System32"]),
+                   FIST_KB_PYTHON="", FAKE_UV_PYTHON=sys.executable, TEST_INSTALLER=str(REPOSITORY / "install.ps1"),
+                   TEST_PROJECT=str(self.project))
+        command = ("try { [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(852) } catch {}; "
+                   "& $env:TEST_INSTALLER $env:TEST_PROJECT --no-hook; exit $LASTEXITCODE")
+        shells = [exe for name in ("powershell", "pwsh") if (exe := shutil.which(name))]
+        self.assertTrue(shells)
+        for shell in shells:
+            with self.subTest(shell=shell):
+                result = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+                                        cwd=self.area, env=env, capture_output=True, timeout=120)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                private = self.project / ".fist-kb"
+                self.assertEqual((private / "python" / ".fist-kb-interpreter").read_text("ascii"),
+                                 "cpython-3.12.99-windows-x86_64-none\\python.exe")
+                # The installed command and the viewer launcher find that Python too; no other one is on PATH.
+                def run(command):
+                    done = subprocess.run(f'cmd.exe /d /c "chcp 852 >nul & {command}"', cwd=self.project, env=env,
+                                          capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    return json.loads(done.stdout)
+
+                self.assertTrue(run(r".fist-kb\fist-kb.cmd setup --mode create --folder .")["ok"])
+                self.assertTrue(run(r".fist-kb\fist-kb.cmd admin viewer install")["ok"])
+                viewer = subprocess.Popen(r'cmd.exe /d /c "chcp 852 >nul & KnowledgeBase\open-kb-viewer.cmd --no-browser"',
+                                          cwd=self.project, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+                try:
+                    self.assertIn("http://127.0.0.1:", viewer.stdout.readline())
+                finally:
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(viewer.pid)], capture_output=True)
+                    viewer.communicate(timeout=30)
+                (self.project / ".fist-kb.json").unlink()
+                for folder in (".fist-kb", ".claude", ".agents", ".codex", "KnowledgeBase"):
+                    shutil.rmtree(self.project / folder, ignore_errors=True)
+
     def test_distinct_writers_in_one_kb(self):
         self.installer()
         self.cli("setup", "--mode", "create", "--folder", ".")

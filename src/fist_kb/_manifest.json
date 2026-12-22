@@ -1,11 +1,11 @@
 {
   "format": 1,
   "package": "fist-kb",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "files": {
     "__init__.py": {
       "bytes": 84,
-      "sha256": "29C62DCDFF8630A2CFC218ED50FA572C865ED3FC83D005E44AC04B0295A25406"
+      "sha256": "638D9BCA85746675861D0B14B06FCFCB8ECCEAC4BE5252B9E847C6F6DBEDEF63"
     },
     "__main__.py": {
       "bytes": 49,
@@ -44,8 +44,8 @@
       "sha256": "891C1384A333B810A90F38D3338BB6B6D3BFD1B4B5E8B8A56DE15B187CEAABC1"
     },
     "_engine/kb_viewer.py": {
-      "bytes": 6749,
-      "sha256": "A85C9295AD0908FBE72DB730FBAF3086FD654B3BAF4943A2455D0552C5510FE0"
+      "bytes": 7132,
+      "sha256": "011D31199F449C062EA0CA77D8B702FCE830441D4A3FB3E40A75CD1DA77C3CAA"
     },
     "_engine/kb_viewer_server.py": {
       "bytes": 7747,

@@ -4,9 +4,9 @@
 
 Fist KB helps agents remember the decisions, facts and context that matter across sessions. It focuses on a simple job: keeping useful knowledge organised and making it easy to find when it is needed. Knowledge lives in readable local files, with a small set of tools for saving, finding and updating it.
 
-## What's new in 0.4.3
+## What's new in 0.4.4
 
-You can now browse a KB in your browser with an optional, read-only [KB viewer](#kb-viewer). It is off until you turn it on. Existing 0.4.x KBs can be used directly. **Upgrading the plugin from 0.4.1 or earlier requires `uv` on your client’s PATH.** [Changelog](CHANGELOG.md)
+The Windows installer now works in project folders with non-ASCII characters in their path when it has to prepare its own Python. Since 0.4.3 you can browse a KB in your browser with an optional, read-only [KB viewer](#kb-viewer). It is off until you turn it on. Existing 0.4.x KBs can be used directly. **Upgrading the plugin from 0.4.1 or earlier requires `uv` on your client’s PATH.** [Changelog](CHANGELOG.md)
 
 ## Install as a plugin
 
@@ -110,7 +110,7 @@ uv run --locked python -m unittest discover -s tests -v
 uv run --locked python scripts/build_release.py
 ```
 
-The plugin launcher uses Python and uv. When tkinter is available on a desktop, setup can open a folder picker. You can also give the agent the path directly. Version 0.4.3 was tested on Windows and Ubuntu under WSL. Native macOS testing is pending. [Validation results](VALIDATION.md)
+The plugin launcher uses Python and uv. When tkinter is available on a desktop, setup can open a folder picker. You can also give the agent the path directly. Version 0.4.4 was tested on Windows and Ubuntu under WSL. Native macOS testing is pending. [Validation results](VALIDATION.md)
 
 [Usage and data format](docs/USAGE.md) · [Client integration](docs/INTEGRATIONS.md)
 

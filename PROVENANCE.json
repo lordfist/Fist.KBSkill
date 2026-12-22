@@ -92,6 +92,13 @@
         "Give plugin users a working viewer command in the README and the setup skill."
       ],
       "state_format_changed": false
+    },
+    {
+      "version": "0.4.4",
+      "changes": [
+        "Prepare and find the installer's private Python in non-ASCII Windows project paths, independent of the console code page."
+      ],
+      "state_format_changed": false
     }
   ]
 }

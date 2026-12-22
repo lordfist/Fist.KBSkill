@@ -106,11 +106,14 @@ try {
         $env:UV_CACHE_DIR = Join-Path $temporary 'uv-cache'
         & $uv python install --no-bin 3.12 | Out-Host
         if ($LASTEXITCODE -ne 0) { throw 'uv could not install Python.' }
-        $python = @((& $uv python find --managed-python 3.12).Trim())
-        $pythonRoot = [IO.Path]::GetFullPath((Join-Path $private 'python')) + '\'
-        $absolutePython = [IO.Path]::GetFullPath($python[0])
-        if (-not $absolutePython.StartsWith($pythonRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected bootstrap interpreter path.' }
-        [IO.File]::WriteAllText($marker, $absolutePython.Substring($pythonRoot.Length))
+        # Look on disk instead of reading the path uv prints: PowerShell decodes that text with the console's code
+        # page, which garbles a non-ASCII project path.
+        $installed = @(Get-ChildItem -LiteralPath (Join-Path $private 'python') -Directory |
+            Where-Object { $_.Name -like 'cpython-3.12.*' -and (Test-Path -LiteralPath (Join-Path $_.FullName 'python.exe') -PathType Leaf) })
+        if ($installed.Count -ne 1) { throw "Expected one private Python 3.12 in $private\python, found $($installed.Count)." }
+        $python = @(Join-Path $installed[0].FullName 'python.exe')
+        if (-not (Test-Python $python)) { throw "The private Python does not start: $($python[0])" }
+        [IO.File]::WriteAllText($marker, (Join-Path $installed[0].Name 'python.exe'))
     }
 
     $exe = $python[0]
