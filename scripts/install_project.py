@@ -736,6 +736,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="Remove what the installer owns; the KB and .fist-kb.json are kept")
     parser.add_argument("--json", action="store_true", help="Print one JSON result")
     options = parser.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):  # redirected on Windows, the default encoding may not fit the project path
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     try:
         project = project_dir(options.project)
         plan = (uninstall if options.uninstall else install)(project, options)

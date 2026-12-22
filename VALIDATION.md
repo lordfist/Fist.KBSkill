@@ -1,5 +1,21 @@
 # Verification
 
+## 0.4.3 · 2026-12-22
+
+| Check | Result |
+| --- | --- |
+| Windows, Python 3.12.15 | All 103 tests ran, each in its own process, with the system's default text encoding. 102 passed and the headless desktop-picker case skipped. |
+| Ubuntu 26.04 under WSL, Python 3.14.4 | The same 103 tests. 102 passed and the hook-command case skipped because uv was not installed. |
+| Redirected output on Windows | Before the fix, 11 installer tests from 0.4.2 and 2 new viewer tests failed on a system using code page 1250, and the viewer stopped for a folder name outside that code page. All pass after it. |
+| Windows viewer launcher | `open-kb-viewer.cmd` started the server from folders with spaces, `&`, parentheses, `č` and Japanese characters. It served the page and state files, answered 404 for paths outside the folder and folder listings, and 403 for another host name. |
+| Viewer page | Checked in a Chromium-based browser on a synthetic KB: overview, records, sources, journal and record detail. HTML and script text showed as text, and the page requested only its own server. |
+| Knowledge engine | The read, write, store, migration, preparation and guest modules have the same bytes as 0.4.2. |
+| Distribution | The wheel, in a fresh environment, created a synthetic KB, verified the runtime manifest and installed the viewer. The unpacked plugin ZIP installed into a project through Windows PowerShell, with an existing Python in a path with `č` and with a private Python in an ASCII path. |
+
+**Known issue, also in 0.4.2:** `install.ps1` can stop with "Unexpected bootstrap interpreter path" when the project path has non-ASCII characters, the console does not use UTF-8 and no Python 3.11+ is found. Setting `FIST_KB_PYTHON` to an existing Python avoids it.
+
+Not checked: the viewer on macOS, in Safari or Firefox, and with very large KBs; double-clicking the launcher; a marketplace installation of 0.4.3.
+
 ## 0.4.2 · 2026-12-02
 
 | Check | Result |

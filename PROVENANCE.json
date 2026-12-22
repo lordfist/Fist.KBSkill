@@ -83,6 +83,15 @@
         "Preserve explicit writer attribution and the 0.4.1 knowledge format."
       ],
       "state_format_changed": false
+    },
+    {
+      "version": "0.4.3",
+      "changes": [
+        "Integrate the optional read-only KB viewer contributed by @dkdotmetrics in PR #2.",
+        "Write UTF-8 from the viewer server and the project installer when their output is redirected on Windows.",
+        "Give plugin users a working viewer command in the README and the setup skill."
+      ],
+      "state_format_changed": false
     }
   ]
 }

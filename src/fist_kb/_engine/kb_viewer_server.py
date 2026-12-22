@@ -141,6 +141,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, help="Use this port on 127.0.0.1 (default: one derived from the folder)")
     parser.add_argument("--no-browser", action="store_true", help="Print the address; do not open a browser")
     options = parser.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):  # redirected on Windows, the default encoding may not fit the folder name
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     folder = os.path.abspath(options.folder)
     if not os.path.isfile(os.path.join(folder, PAGE)) or not os.path.isfile(os.path.join(folder, "core.json")):
         print(f"Fist KB viewer: {folder} has no {PAGE} and core.json; run `fist-kb admin viewer install`.",

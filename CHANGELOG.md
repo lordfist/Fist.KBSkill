@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.4.3
 
-- Optional read-only KB viewer: `fist-kb admin viewer install` puts `kb-viewer.html`, a small local server (`kb-viewer-server.py`, standard library only) and a launcher for the current system (`open-kb-viewer.cmd` on Windows, `open-kb-viewer.sh` elsewhere) into the KnowledgeBase folder. The launcher serves the folder on 127.0.0.1, read-only, and opens the page, which searches, filters and browses records, links and backlinks, log and history, sources (including their prepared text, hash-checked) and writes, straight from the KB's own files. Nothing is generated on commit. `admin viewer refresh|remove|status`, the installer's `--with-viewer`, and the setup skill offers it.
+- Optional read-only KB viewer: `fist-kb admin viewer install` puts `kb-viewer.html`, a small local server (`kb-viewer-server.py`, standard library only) and a launcher for the current system (`open-kb-viewer.cmd` on Windows, `open-kb-viewer.sh` elsewhere) into the KnowledgeBase folder. The launcher serves the folder on 127.0.0.1, read-only, and opens the page, which searches, filters and browses records, links and backlinks, log and history, sources (including their prepared text, hash-checked) and writes, straight from the KB's own files. Nothing is generated on commit. `admin viewer refresh|remove|status`, the installer's `--with-viewer`, and the setup skill offers it. Contributed by @dkdotmetrics in PR #2.
+- On Windows, the viewer server and the project installer write UTF-8 when their output is redirected. A project path outside the system code page no longer stops them or garbles their output.
+- Existing 0.4.x KBs keep their data format.
 
 ## 0.4.2
 

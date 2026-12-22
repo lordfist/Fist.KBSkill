@@ -4,9 +4,9 @@
 
 Fist KB helps agents remember the decisions, facts and context that matter across sessions. It focuses on a simple job: keeping useful knowledge organised and making it easy to find when it is needed. Knowledge lives in readable local files, with a small set of tools for saving, finding and updating it.
 
-## What's new in 0.4.2
+## What's new in 0.4.3
 
-You can now install Fist KB into a single project, use it from the command line, and add MCP if you need it. The marketplace plugin uses the same Python launcher on Windows, Linux and macOS. **Upgrading the plugin from 0.4.1 requires `uv` on your client’s PATH.** Your existing 0.4.1 KB can be used directly, with the same data format, project selection and writer attribution. [Changelog](CHANGELOG.md)
+You can now browse a KB in your browser with an optional, read-only [KB viewer](#kb-viewer). It is off until you turn it on. Existing 0.4.x KBs can be used directly. **Upgrading the plugin from 0.4.1 or earlier requires `uv` on your client’s PATH.** [Changelog](CHANGELOG.md)
 
 ## Install as a plugin
 
@@ -82,7 +82,17 @@ Records are local JSON and JSONL files you can inspect and back up. In a Git wor
 
 ### KB viewer
 
-To browse a KB yourself, turn on the optional read-only viewer: ask the agent during setup, or run `fist-kb admin viewer install` (per-project install: `sh .fist-kb/fist-kb admin viewer install`). It adds the page, a small local server and a launcher for your system to the KnowledgeBase folder. Double-click `KnowledgeBase/open-kb-viewer.cmd` on Windows, or run `sh KnowledgeBase/open-kb-viewer.sh` on Linux and macOS: the KB opens in your browser, served to this computer only and read-only, until you close the window or press Ctrl+C. Search by words or IDs, filter by kind, status, creator, topic and date, and follow links, backlinks, log and history, sources (with the prepared text of prepared sources) and past writes. The page reads the KB files themselves, so a reload always shows the latest revision. `admin viewer remove` turns it off.
+To browse a KB yourself, turn on the optional read-only viewer: ask the agent during setup, or run the command for your installation:
+
+```text
+# Per-project install, in the project folder (Windows: .\.fist-kb\fist-kb.cmd admin viewer install)
+sh .fist-kb/fist-kb admin viewer install
+
+# Plugin install, which has no fist-kb command of its own
+uvx --from git+https://github.com/lordfist/Fist.KBSkill fist-kb --kb /absolute/path/to/KnowledgeBase admin viewer install
+```
+
+This adds the page, a small local server and a launcher for your system to the KnowledgeBase folder. Double-click `KnowledgeBase/open-kb-viewer.cmd` on Windows, or run `sh KnowledgeBase/open-kb-viewer.sh` on Linux and macOS: the KB opens in your browser, served to this computer only and read-only, until you close the window or press Ctrl+C. Search by words or IDs, filter by kind, status, creator, topic and date, and follow links, backlinks, log and history, sources (with the prepared text of prepared sources) and past writes. The page reads the KB files themselves, so a reload always shows the latest revision. `admin viewer remove` turns it off.
 
 ## CLI and development
 
@@ -100,7 +110,7 @@ uv run --locked python -m unittest discover -s tests -v
 uv run --locked python scripts/build_release.py
 ```
 
-The plugin launcher uses Python and uv. When tkinter is available on a desktop, setup can open a folder picker. You can also give the agent the path directly. Version 0.4.2 was tested on Windows and Ubuntu under WSL. Native macOS testing is pending. [Validation results](VALIDATION.md)
+The plugin launcher uses Python and uv. When tkinter is available on a desktop, setup can open a folder picker. You can also give the agent the path directly. Version 0.4.3 was tested on Windows and Ubuntu under WSL. Native macOS testing is pending. [Validation results](VALIDATION.md)
 
 [Usage and data format](docs/USAGE.md) · [Client integration](docs/INTEGRATIONS.md)
 
