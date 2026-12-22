@@ -46,7 +46,7 @@ curl -LsSf https://raw.githubusercontent.com/lordfist/Fist.KBSkill/main/install.
 
 From a checkout, run `sh install.sh /path/to/project` or `.\install.ps1 C:\path\to\project`. The installer uses Python 3.11+ if one is available; otherwise it prepares a private Python with uv inside the project.
 
-Use `sh .fist-kb/fist-kb read` or `.\.fist-kb\fist-kb.cmd read` on Windows once you have chosen your KB folder. Add `--with-mcp` to the installer for an MCP server. Codex requires project trust and hook review in `/hooks`.
+Use `sh .fist-kb/fist-kb read` or `.\.fist-kb\fist-kb.cmd read` on Windows once you have chosen your KB folder. Add `--with-mcp` to the installer for an MCP server, or `--with-viewer` for the [KB viewer](#kb-viewer) once a KB is selected. Codex requires project trust and hook review in `/hooks`.
 
 To preview, run the installer from a checkout with Python 3.11+ and `--dry-run`. Reinstall checks the files it owns. An edited skill or conflicting file is preserved and reported. `--uninstall` removes managed files and settings, keeping your knowledge, edits, backups and any downloaded runtime cache. [Installer options](docs/INTEGRATIONS.md#install-into-one-project)
 
@@ -79,6 +79,10 @@ No model dependency or vector database is required. Agents explicitly choose wha
 Each project remembers its chosen KB in a small `.fist-kb.json` file. Different projects can use different knowledge bases, and the data stays separate from plugin installations and caches.
 
 Records are local JSON and JSONL files you can inspect and back up. In a Git working tree, the per-project installer puts the selected KB and machine-specific files in Git’s local exclusions. Use `--share-kb` to allow intentional versioning of the selected knowledge, or `--private-kb` to restore the private default. Git continues to track files already in its index. Marketplace-only and standalone CLI users manage their own Git exclusions.
+
+### KB viewer
+
+To browse a KB yourself, turn on the optional read-only viewer: ask the agent during setup, or run `fist-kb admin viewer install` (per-project install: `sh .fist-kb/fist-kb admin viewer install`). It adds the page, a small local server and a launcher for your system to the KnowledgeBase folder. Double-click `KnowledgeBase/open-kb-viewer.cmd` on Windows, or run `sh KnowledgeBase/open-kb-viewer.sh` on Linux and macOS: the KB opens in your browser, served to this computer only and read-only, until you close the window or press Ctrl+C. Search by words or IDs, filter by kind, status, creator, topic and date, and follow links, backlinks, log and history, sources (with the prepared text of prepared sources) and past writes. The page reads the KB files themselves, so a reload always shows the latest revision. `admin viewer remove` turns it off.
 
 ## CLI and development
 

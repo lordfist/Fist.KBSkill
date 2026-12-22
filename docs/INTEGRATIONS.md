@@ -15,6 +15,7 @@ The repository root is the shared plugin for Windows, macOS and Linux. Both mark
 | `.claude/settings.local.json` | SessionStart hook (exec form), permission to run reads and to write request files in `.fist-kb/requests/`, and with `--with-mcp` the read tools; `--allow-writes` adds writes (command and MCP tool) |
 | `.codex/hooks.json` | SessionStart hook; Codex runs it in a trusted project after review in `/hooks` |
 | `.mcp.json`, `.codex/config.toml`, `.fist-kb/venv/` | Only with `--with-mcp`: the MCP server in a private environment (uv or pip, network once) |
+| `KnowledgeBase/kb-viewer.html`, `kb-viewer-server.py`, `open-kb-viewer.cmd` (Windows) or `open-kb-viewer.sh` (Linux, macOS) | Only with `--with-viewer` and an already selected KB (otherwise the installer prints the command for after setup): the read-only viewer, part of the KB folder, so `--uninstall` keeps it; `fist-kb admin viewer remove` deletes it |
 
 The installer checks managed payloads and host settings before applying changes. A first install refuses an existing file at a managed destination. Other files in the same folder are preserved. Reinstall uses file hashes in `.fist-kb/install.json` to detect user edits. Move an edited file aside if you want to replace it. Uninstall removes unchanged managed files and the entries the installer added. It keeps edited files, the KB, the selection, backups and reusable runtime caches under `.fist-kb/`. A project with an unrecognized development receipt must move its old installation aside first.
 

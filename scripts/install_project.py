@@ -693,6 +693,22 @@ def uninstall(project: Path, options: argparse.Namespace) -> Plan:
         return plan
 
 
+def enable_viewer(project: Path) -> dict:
+    """Turn on the KB viewer for the project's selected KB, if it has one yet (it usually does not before setup)."""
+    if not (project / ".fist-kb.json").is_file():
+        return {"enabled": False, "reason": "no KB is selected yet",
+                "next": "After setup: sh .fist-kb/fist-kb admin viewer install (Windows: .fist-kb\\fist-kb.cmd ...)"}
+    completed = subprocess.run([sys.executable, "-B", str(project / HOME / "run.py"), "admin", "viewer", "install"],
+                               cwd=project, capture_output=True, encoding="utf-8", timeout=300)
+    try:
+        result = json.loads(completed.stdout)
+    except ValueError:
+        raise InstallError(f"Could not turn on the viewer: {completed.stdout}{completed.stderr}") from None
+    if not result.get("ok"):
+        raise InstallError(f"Could not turn on the viewer: {json.dumps(result.get('error', result))}")
+    return {"enabled": True, "page": result["viewer"], "launcher": result["launcher"], "next": result["next"]}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="install_project.py", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -711,6 +727,10 @@ def main(argv: list[str] | None = None) -> int:
                          help="Allow the selected KB data to be included in Git")
     sharing.add_argument("--private-kb", dest="share_kb", action="store_false", default=None,
                          help="Protect untracked KB data with local Git exclusions (default on first install)")
+    parser.add_argument("--with-viewer", action="store_true",
+                        help="Also turn on the read-only KB viewer (a page, a local server and a launcher for "
+                             "this system in the KnowledgeBase folder) when a KB is already selected; otherwise "
+                             "print how to turn it on after setup")
     parser.add_argument("--dry-run", action="store_true", help="Show what would change without changing anything")
     parser.add_argument("--uninstall", action="store_true",
                         help="Remove what the installer owns; the KB and .fist-kb.json are kept")
@@ -719,6 +739,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         project = project_dir(options.project)
         plan = (uninstall if options.uninstall else install)(project, options)
+        viewer = (enable_viewer(project) if options.with_viewer and not options.uninstall and not options.dry_run
+                  else None)
     except (InstallError, ValueError, OSError, subprocess.SubprocessError) as error:
         if options.json:
             print(json.dumps({"ok": False, "error": str(error)}))
@@ -727,6 +749,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     result = {"ok": True, "project": str(project), "version": version(), "dry_run": options.dry_run,
               "operation": "uninstall" if options.uninstall else "install", "changes": plan.changes}
+    if viewer is not None:
+        result["viewer"] = viewer
     if options.json:
         print(json.dumps(result, ensure_ascii=False))
         return 0
@@ -735,6 +759,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{verb} {len(plan.changes)} file(s)" + (":" if plan.changes else "; already up to date."))
     for change in plan.changes:
         print(f"  {change['action']:6} {change['path']}")
+    if viewer is not None:
+        print(f"Viewer: {viewer['next']}" if viewer["enabled"] else f"Viewer: {viewer['reason']}. {viewer['next']}")
     if not options.uninstall and not options.dry_run:
         print("\nNext:\n"
               "  1. Start Claude Code or Codex in this project and ask: \"Set up Fist KB for this project.\"\n"

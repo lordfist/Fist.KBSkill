@@ -391,6 +391,112 @@ class PublicCliTests(unittest.TestCase):
         inspection = self.native("prepare", "inspect", outside, "--compact", ok=False)
         self.assertFalse(inspection["ok"])
 
+    VIEWER = ("kb-viewer.html", "kb-viewer-server.py")
+    LAUNCHER = "open-kb-viewer.cmd" if os.name == "nt" else "open-kb-viewer.sh"
+
+    def test_viewer_is_off_until_installed(self):
+        self.write({"changes": [new(title="No viewer yet")]})
+        self.assertEqual({p.name for p in self.kb.iterdir()}, set(STATE))
+        status = self.native("admin", "viewer", "status")
+        self.assertEqual((status["enabled"], status["files"]["kb-viewer-server.py"]), (False, False))
+        refused = self.native("admin", "viewer", "refresh", ok=False)
+        self.assertEqual(refused["error"]["code"], "viewer_not_installed")
+
+    def test_viewer_install_adds_page_server_and_launcher_and_writes_add_nothing(self):
+        before = self.state()
+        installed = self.native("admin", "viewer", "install")
+        self.assertEqual(self.state(), before, "installing the viewer must not change the KB state")
+        added = {*self.VIEWER, self.LAUNCHER}
+        self.assertEqual(sorted(installed["updated"]), sorted(added))
+        self.assertEqual(Path(installed["launcher"]), self.kb / self.LAUNCHER)
+        self.assertEqual({p.name for p in self.kb.iterdir()}, {*STATE, *added}, "only this system's launcher")
+        self.assertTrue((self.kb / "kb-viewer.html").read_bytes().startswith(b"<!doctype html>"))
+        written = self.write({"changes": [new(title="Viewer reads the live files")]})
+        self.assertEqual(written["outcome"], "committed")
+        self.assertNotIn("warnings", written)
+        self.assertEqual({p.name for p in self.kb.iterdir()}, {*STATE, *added}, "a write generates no viewer files")
+        self.assertTrue(self.native("admin", "validate")["ok"])
+        self.assertEqual(self.native("admin", "viewer", "refresh")["updated"], [])
+        (self.kb / "kb-viewer.html").write_bytes(b"old page")
+        self.assertEqual(self.native("admin", "viewer", "refresh")["updated"], ["kb-viewer.html"])
+        kept = self.state()
+        removed = self.native("admin", "viewer", "remove")
+        self.assertEqual(sorted(removed["removed"]), sorted(added))
+        self.assertEqual({p.name for p in self.kb.iterdir()}, set(STATE))
+        self.assertEqual(self.state(), kept)
+
+    def test_viewer_launchers_try_this_python_first_and_refresh_keeps_both(self):
+        self.native("admin", "viewer", "install")
+        other = "open-kb-viewer.sh" if os.name == "nt" else "open-kb-viewer.cmd"
+        (self.kb / other).write_bytes(b"")  # the KB folder was also opened on the other system
+        self.assertEqual(self.native("admin", "viewer", "refresh")["updated"], [other])
+        script = (self.kb / "open-kb-viewer.sh").read_text("utf-8")
+        self.assertTrue(script.startswith("#!/bin/sh\n") and "\r" not in script)
+        self.assertIn('"$here/kb-viewer-server.py" "$@"', script)
+        batch = (self.kb / "open-kb-viewer.cmd").read_bytes()
+        self.assertTrue(batch.isascii() and batch.startswith(b"@echo off\r\n"), batch[:40])
+        self.assertNotIn(b"\n", batch.replace(b"\r\n", b""))
+        self.assertIn(b'set "FIST_KB_VIEWER=%~dp0kb-viewer-server.py"', batch)
+        launcher = (self.kb / self.LAUNCHER).read_bytes().decode("utf-8")
+        self.assertIn(sys.executable, launcher, "the Python running Fist KB is tried before python3/py/python")
+
+    def serve(self, *args):
+        """Start the viewer the way a user does (the launcher; on Windows its server directly)."""
+        launch = ([sys.executable, "-B", self.kb / "kb-viewer-server.py"] if os.name == "nt"
+                  else ["sh", self.kb / "open-kb-viewer.sh"])
+        process = subprocess.Popen([*map(str, launch), "--no-browser", *args], cwd=self.host, env=self.env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
+
+        def stop():
+            process.terminate()
+            process.communicate(timeout=30)
+
+        self.addCleanup(stop)
+        line = process.stdout.readline()
+        self.assertIn("http://127.0.0.1:", line, process.stderr.read() if process.poll() is not None else line)
+        return process, line.split()[-1]
+
+    def fetch(self, url, method="GET", host=None):
+        import urllib.error
+        import urllib.request
+        request = urllib.request.Request(url, method=method, headers={"Host": host} if host else {})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.status, response.headers, response.read(), response.url
+        except urllib.error.HTTPError as error:
+            return error.code, error.headers, error.read(), url
+
+    def test_viewer_server_serves_the_kb_folder_to_this_computer_only(self):
+        self.native("admin", "viewer", "install")
+        original = self.project / "viewer-source.md"
+        original.write_bytes(b"# Synthetic source\n\nThe viewer shows a magenta label.\n")
+        self.write({"changes": [{"source": {"ref": "s", "locator": {"type": "file", "path": str(original)}}},
+                                new(statement="Cites it.", sources=["$s"])]})
+        prepared = self.native("prepare", "prepare", "SRC-0001", "--actor", "Synthetic regression", "--compact")
+        self.assertEqual(prepared["outcome"], "committed", prepared)
+        (self.project / "secret.txt").write_text("outside the KB folder\n", encoding="utf-8")
+        process, url = self.serve()
+        base = url.rsplit("/", 1)[0]
+        status, headers, body, _ = self.fetch(url)
+        self.assertEqual(status, 200)
+        self.assertTrue(body.startswith(b"<!doctype html>"))
+        self.assertEqual((headers["Content-Type"], headers["Cache-Control"]), ("text/html; charset=utf-8", "no-store"))
+        for name in (*STATE, "prepared/SRC-0001.jsonl"):
+            self.assertEqual(self.fetch(f"{base}/{name}")[2], (self.kb / name).read_bytes(), name)
+        self.assertEqual(self.fetch(base + "/")[3], url, "the root opens the page")
+        for path in ("/prepared/", "/../secret.txt", "/%2e%2e/secret.txt"):
+            self.assertEqual(self.fetch(base + path)[0], 404, path)
+        if os.name != "nt":
+            (self.kb / "escape.txt").symlink_to(self.project / "secret.txt")
+            self.assertEqual(self.fetch(base + "/escape.txt")[0], 404, "a link out of the folder is not followed")
+            (self.kb / "escape.txt").unlink()
+        self.assertEqual(self.fetch(url, host="attacker.example")[0], 403, "DNS rebinding: other host names refused")
+        self.assertEqual(self.fetch(url, method="POST")[0], 501)
+        again = subprocess.run([sys.executable, "-B", str(self.kb / "kb-viewer-server.py"), "--no-browser"],
+                               cwd=self.host, env=self.env, capture_output=True, encoding="utf-8", timeout=60)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn(f"already running: {url}", again.stdout)
+        self.assertIsNone(process.poll())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

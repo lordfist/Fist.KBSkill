@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Optional read-only KB viewer: `fist-kb admin viewer install` puts `kb-viewer.html`, a small local server (`kb-viewer-server.py`, standard library only) and a launcher for the current system (`open-kb-viewer.cmd` on Windows, `open-kb-viewer.sh` elsewhere) into the KnowledgeBase folder. The launcher serves the folder on 127.0.0.1, read-only, and opens the page, which searches, filters and browses records, links and backlinks, log and history, sources (including their prepared text, hash-checked) and writes, straight from the KB's own files. Nothing is generated on commit. `admin viewer refresh|remove|status`, the installer's `--with-viewer`, and the setup skill offers it.
+
 ## 0.4.2
 
 - Install into one project with `install.sh` or `install.ps1`. The project-local CLI, skills and hooks use the selected KB. Add `--with-mcp` for MCP access. The CLI also accepts `--project DIR`.

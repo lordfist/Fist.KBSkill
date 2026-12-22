@@ -1,0 +1,2450 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fist KB viewer</title>
+<!-- Fist KB viewer: read-only, self-contained, no libraries. It reads the KB's own files (core.json, records.jsonl,
+     sources.json, journal.jsonl, prepared/…) from the folder it is served from: open-kb-viewer.cmd / .sh beside it
+     starts kb-viewer-server.py on 127.0.0.1 and opens it. Opened straight from disk it cannot read them, so it
+     asks for the folder instead. All KB text is shown with textContent, never parsed as HTML. -->
+<style>
+/* Terminal look: dark by default (◐ switches to light), monospace, square corners, high contrast. */
+:root {
+  --mono: ui-monospace, "JetBrains Mono", "Cascadia Mono", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
+  --bg: #0a0c0d; --panel: #0f1214; --text: #ececec; --muted: #a2aab2; --line: #3a4148; --accent: #5cc8ff;
+  --accent-soft: #10303f; --mark: #6a5a00; --chip: #1a1f23; --bad: #ff5f5f; --ok: #5fdf8f; --warn: #ffcc4d;
+  --k-task: #5cc8ff; --k-owner_decision: #c792ff; --k-recommendation: #4fe0d8; --k-observed_fact: #5fdf8f;
+  --k-source_claim: #ffcc4d; --k-inference: #ff9a5c; --k-assumption: #b8c0c8; --k-open_question: #ff7ab8;
+  color-scheme: dark;
+}
+:root[data-theme="light"] {
+  --bg: #ffffff; --panel: #ffffff; --text: #000000; --muted: #3d4349; --line: #9aa2aa; --accent: #0047c2;
+  --accent-soft: #dce8ff; --mark: #ffe066; --chip: #eef0f2; --bad: #b00020; --ok: #0a6b30; --warn: #8a5300;
+  --k-task: #0047c2; --k-owner_decision: #6a1fb5; --k-recommendation: #006b73; --k-observed_fact: #0a6b30;
+  --k-source_claim: #8a5300; --k-inference: #a33d00; --k-assumption: #4a525a; --k-open_question: #b0004e;
+  color-scheme: light;
+}
+*, *::before, *::after { box-sizing: border-box; }  /* pseudo-elements too: the attention rings are ::after */
+body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.55 var(--mono); }
+a { color: var(--accent); text-decoration: none; cursor: pointer; }
+a:hover { text-decoration: underline; }
+button, input, select { font: inherit; color: inherit; }
+button { background: var(--chip); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+button:hover { border-color: var(--accent); }
+input[type=search], input[type=date], select { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
+mark { background: var(--mark); color: inherit; border-radius: 2px; }
+header { position: sticky; top: 0; z-index: 5; background: var(--panel); border-bottom: 1px solid var(--line);
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px 16px; }
+header h1 { font-size: 16px; margin: 0; display: flex; gap: 8px; align-items: baseline; white-space: nowrap; }
+header h1 .brand { font-size: 11px; font-weight: 500; color: var(--muted); letter-spacing: .03em; }
+header h1 .brand[hidden] { display: none; }
+nav { display: flex; gap: 4px; }
+nav a { padding: 4px 10px; border-radius: 6px; color: var(--text); }
+nav a.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+#meta { color: var(--muted); font-size: 12px; margin-left: auto; }
+#stale { color: var(--warn); font-size: 12px; }
+#subbar { flex: 1 0 100%; min-width: 0; display: flex; flex-direction: column; gap: 6px; }  /* never wider than the window */
+#subbar:empty { display: none; }
+#subbar > * { margin: 0; }
+main { padding: 16px; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; }
+.card h2 { font-size: 15px; margin: 0 0 8px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+.halves, .quarters { display: grid; gap: 12px; }
+.halves { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.quarters { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.halves > .card, .quarters > .card { margin-bottom: 12px; }
+.card h2 .more-link { float: right; font-size: 12px; font-weight: normal; }
+.card .note { margin: -4px 0 8px; }
+td.count { text-align: right; color: var(--muted); white-space: nowrap; width: 1%; }
+ul.tasks { list-style: none; padding-left: 0; margin: 0; }
+ul.tasks li { margin: 3px 0; padding: 2px 6px 2px 24px; position: relative; border-radius: 6px; }
+ul.tasks li .mark { position: absolute; left: 6px; width: 14px; text-align: center; color: var(--muted); }
+ul.tasks li.current { font-weight: 600; background: var(--accent-soft); }
+ul.tasks li.current .mark { color: var(--accent); }
+ul.tasks li.active .mark { color: var(--ok); animation: pulse 1.6s ease-in-out infinite; }
+ul.tasks li.current.active .mark { color: var(--accent); }
+@keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .25; transform: scale(.8); } }
+@media (prefers-reduced-motion: reduce) { ul.tasks li.active .mark { animation: none; } }
+ul.tasks li.done { color: var(--muted); }
+ul.tasks li.done .mark { color: var(--ok); font-weight: 700; }
+ul.tasks li.done.cancelled .mark { color: var(--bad); }
+ul.tasks li.done .task-title { text-decoration: line-through; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); }
+ul.tasks li.done a.id { color: var(--muted); }
+h3.group { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 12px 0 4px; }
+h3.group .more-link { float: none; text-transform: none; letter-spacing: 0; margin-left: 4px; }
+.current-chip { background: var(--accent-soft); color: var(--accent); }
+.topic-grid { --row: 70px; display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  grid-auto-rows: var(--row); gap: 10px; }
+.topic-grid.collapsed { max-height: calc(3 * var(--row) + 2 * 10px); overflow: hidden; }
+.topic-card { display: block; border: 1px solid transparent; border-radius: 8px; padding: 9px 12px; color: var(--text);
+  overflow: hidden; background: color-mix(in srgb, var(--chip) 55%, transparent); }
+.topic-card:hover { border-color: var(--accent); background: var(--accent-soft); text-decoration: none; }
+.topic-title { font-weight: 600; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: flex; gap: 6px; }
+.topic-title .n { margin-left: auto; color: var(--muted); font-weight: 400; font-size: 12px; }
+.topic-about { font-size: 12px; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; }
+.topic-toggle { margin-top: 10px; background: none; border: 0; color: var(--accent); padding: 0; font-size: 12px; }
+.st-completed, .st-resolved { color: var(--muted); }
+/* People: a line-art role icon in the person's colour, then the name */
+.person { display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; }
+.person svg { width: 14px; height: 14px; flex: none; color: var(--pc); }
+.person .pname { color: var(--text); }
+.persons { display: inline-flex; flex-wrap: wrap; gap: 2px 10px; }
+/* Hover preview of a record or source (a .tip: fixed, never takes the mouse) */
+.tip.peek { width: 340px; font-size: 13px; }
+.peek .p-head { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; margin-bottom: 2px; }
+.peek .p-title { font-weight: 600; margin: 2px 0 4px; }
+.peek .p-text { color: var(--muted); display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden;
+  overflow-wrap: anywhere; }
+.peek .p-meta { margin-top: 6px; font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: center; }
+/* New / changed since the last visit */
+.badge.new { color: var(--accent); background: var(--accent-soft); }
+.badge.changed { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
+.since { border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line)); border-radius: 8px; padding: 10px 14px 12px; margin: 0 0 14px;
+  background: color-mix(in srgb, var(--accent-soft) 45%, transparent); }
+.since .s-head { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: baseline; }
+.since .s-head b { font-size: 14px; }
+.since .s-head button { margin-left: auto; }
+.since .s-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 32px; margin-top: 6px; }
+@media (max-width: 900px) { .since .s-cols { grid-template-columns: minmax(0, 1fr); } }
+/* Connections graph */
+.graph-tools { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; font-size: 12px; color: var(--muted); margin: 2px 0 4px; }
+.graph-tools button { margin-left: auto; }
+.graph-tools .key { display: inline-flex; gap: 4px; align-items: center; }
+svg.graph { width: 100%; height: 360px; display: block; }
+svg.graph.big { height: 580px; }
+svg.graph .ge { stroke: var(--line); stroke-width: 1; }
+svg.graph .ge.direct { stroke: color-mix(in srgb, var(--muted) 70%, transparent); stroke-width: 1.3; }
+svg.graph .ge.back { stroke-dasharray: 4 3; }
+svg.graph .gn circle { stroke: var(--k, var(--muted)); stroke-width: 1.5; fill: color-mix(in srgb, var(--k, var(--muted)) 20%, var(--panel)); }
+svg.graph .gn:hover circle { stroke-width: 3; }
+svg.graph .gn.center circle { stroke-width: 2.5; fill: color-mix(in srgb, var(--k, var(--muted)) 45%, var(--panel)); }
+svg.graph .gn.faded { opacity: .45; }
+/* alive and breathing: nodes and lines fade in, the centre breathes with a faint halo, dashes flow along direct links */
+@keyframes g-in { from { opacity: 0; } }
+@keyframes g-breathe { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.12); } }
+@keyframes g-halo { 0% { transform: scale(1); opacity: .35; } 70%, 100% { transform: scale(2.2); opacity: 0; } }
+@keyframes g-flow { from { stroke-dashoffset: 6; } to { stroke-dashoffset: -400; } }
+svg.graph .gn { animation: g-in .5s ease-out both; animation-delay: calc(var(--i, 0) * 12ms); }
+svg.graph .ge { animation: g-in .7s ease-out both .1s; }
+svg.graph .gn.center circle:not(.halo) { transform-box: fill-box; transform-origin: center; animation: g-breathe 3.6s ease-in-out infinite; }
+svg.graph .gn.center circle.halo { fill: none; stroke: var(--k, var(--accent)); stroke-width: 1; transform-box: fill-box; transform-origin: center;
+  animation: g-halo 3.6s ease-out infinite; }
+/* one short bright pulse now and then per direct link (a 6 px dash with a long gap), so solid / dashed keep their meaning */
+svg.graph .ge.flow { stroke: var(--accent); stroke-width: 2; stroke-linecap: round; stroke-dasharray: 6 400; opacity: .85;
+  animation: g-flow 2.8s linear infinite; animation-delay: var(--fd, 0s); }
+@media (prefers-reduced-motion: reduce) {
+  svg.graph .gn, svg.graph .ge, svg.graph .gn.center circle, svg.graph .ge.flow { animation: none; }
+  svg.graph .ge.flow, svg.graph .gn.center circle.halo { display: none; }
+}
+svg.graph text { font: 10px var(--mono); fill: var(--muted); }
+svg.graph .gn.center text { fill: var(--text); font-weight: 600; }
+svg.graph .gn:hover text { fill: var(--text); }
+/* Time machine: an icon in the header opens a panel below it */
+#tmbtn { display: inline-flex; align-items: center; padding: 4px 8px; }
+#tmbtn svg { width: 16px; height: 16px; }
+#tmbtn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.tm-panel { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 8px 12px; margin: 0 0 14px; }
+/* "Back to now" and × sit at the right end; × alone when already at now */
+.tm .tm-now { margin-left: auto; }
+.tm .tm-now[hidden] + .close { margin-left: auto; }
+.tm { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.tm .tm-label { font-size: 12px; font-weight: 600; color: var(--muted); }
+/* Timeline: fixed width, a 2 px track filled up to the playhead, the playhead a thin line (wider invisible grab area) */
+.tm input[type=range] { -webkit-appearance: none; appearance: none; flex: 0 0 360px; width: 360px; height: 20px; margin: 0;
+  background: transparent; cursor: pointer; --p: 100%; }
+.tm input[type=range]::-webkit-slider-runnable-track { height: 2px; border-radius: 1px;
+  background: linear-gradient(to right, var(--accent) var(--p), var(--line) var(--p)); }
+.tm input[type=range]::-moz-range-track { height: 2px; border-radius: 1px; background: var(--line); }
+.tm input[type=range]::-moz-range-progress { height: 2px; border-radius: 1px; background: var(--accent); }
+.tm input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 2px; height: 16px; margin-top: -7px;
+  background: var(--text); background-clip: content-box; border: solid transparent; border-width: 0 5px; box-sizing: content-box; border-radius: 0; }
+.tm input[type=range]::-moz-range-thumb { width: 2px; height: 16px; background: var(--text); background-clip: content-box;
+  border: solid transparent; border-width: 0 5px; border-radius: 0; }
+.tm input[type=range]:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
+.tm input[type=range]:disabled { opacity: .45; cursor: default; }
+.tm .tm-info { font-size: 12px; color: var(--muted); min-width: 0; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tm .tm-info .person { vertical-align: middle; }
+.tm .tm-info b { color: var(--text); }
+.tm button { min-width: 34px; }
+@media (max-width: 560px) { .tm input[type=range] { flex: 1 1 100px; width: auto; min-width: 0; } .tm .tm-info { order: 5; flex: 1 1 100%; max-width: 100%; } }
+.past .ov-hero .purpose { color: var(--muted); }
+/* Needs attention: a pinging dot, rows that slide in, then each status mark sends out a soft ring in its colour.
+   Live view only (not while the time machine shows the past), and none with reduced motion. */
+@keyframes attn-ping { 0% { transform: scale(1); opacity: .75; } 75%, 100% { transform: scale(2.4); opacity: 0; } }
+@keyframes attn-ring { 0% { transform: scale(.6); opacity: .95; } 70%, 100% { transform: scale(1.5); opacity: 0; } }
+@keyframes attn-glow { 0% { transform: scale(.7); opacity: .45; } 60%, 100% { transform: scale(1.6); opacity: 0; } }
+@keyframes attn-bump { 0%, 30%, 100% { transform: scale(1); } 10% { transform: scale(1.3); } }
+@keyframes attn-tint { 0%, 100% { background: transparent; } 15% { background: color-mix(in srgb, var(--sc, var(--warn)) 14%, transparent); } 55% { background: transparent; } }
+@keyframes attn-rise { from { opacity: 0; transform: translateX(-8px); } to { opacity: 1; transform: none; } }
+@keyframes attn-pop { 0% { opacity: 0; transform: scale(.6); } 60% { opacity: 1; transform: scale(1.12); } 100% { transform: scale(1); } }
+.attn-dot { position: relative; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--warn);
+  vertical-align: middle; margin-right: 5px; }
+.attn-dot::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--warn);
+  animation: attn-ping 1.4s cubic-bezier(0, 0, .2, 1) infinite; }
+.attn .mini-row { animation: attn-rise .3s ease-out both, attn-tint 1.6s ease-out infinite;
+  animation-delay: calc(var(--i, 0) * 40ms + 60ms), calc(var(--i, 0) * .2s + .4s); }
+/* the mark becomes a small box centred on its symbol, so the ring is centred on the symbol too */
+.attn .mini-row { align-items: center; }
+.attn .mini-row .mark { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px;
+  line-height: 1; flex: none; }
+.attn .mini-row .mark svg { width: 14px; height: 14px; display: block; position: relative; z-index: 1;
+  animation: attn-bump 1.6s ease-out infinite; animation-delay: calc(var(--i, 0) * .2s + .4s); }
+.attn .mini-row .mark::before { content: ""; position: absolute; left: 50%; top: 50%; width: 12px; height: 12px; margin: -6px 0 0 -6px;
+  border-radius: 50%; background: currentColor; opacity: 0; pointer-events: none;
+  animation: attn-glow 1.6s ease-out infinite; animation-delay: calc(var(--i, 0) * .2s + .4s); }
+.attn .mini-row .mark::after { content: ""; position: absolute; left: 50%; top: 50%; width: 12px; height: 12px; margin: -6px 0 0 -6px;
+  border-radius: 50%; border: 2px solid currentColor; opacity: 0; pointer-events: none;
+  animation: attn-ring 1.6s ease-out infinite; animation-delay: calc(var(--i, 0) * .2s + .4s); }
+.attn .mini-row:hover { background: color-mix(in srgb, var(--warn) 12%, transparent); }
+.stat.warn .num { animation: attn-pop .35s ease-out both .05s; }
+/* Open tasks: the same beat, calmer (2.4 s, fainter), blue for active work, the status colour for blocked / paused */
+.attn-dot.blue, .attn-dot.blue::after { background: var(--accent); }
+.stat.open .num { color: var(--accent); animation: attn-pop .35s ease-out both .1s; }
+ul.tasks li.beat { animation: attn-rise .3s ease-out both, open-tint 2.4s ease-out infinite;
+  animation-delay: calc(var(--i, 0) * 40ms + 100ms), calc(var(--i, 0) * .3s + .6s); }
+@keyframes open-tint { 0%, 100% { background: transparent; } 15% { background: color-mix(in srgb, var(--sc, var(--accent)) 8%, transparent); } 55% { background: transparent; } }
+ul.tasks li.beat .mark { top: 50%; margin-top: -7px; height: 14px; display: flex; align-items: center; justify-content: center;
+  color: var(--sc, var(--accent)); }
+ul.tasks li.beat .mark svg { width: 14px; height: 14px; display: block; position: relative; z-index: 1;
+  animation: attn-bump 2.4s ease-out infinite; animation-delay: calc(var(--i, 0) * .3s + .6s); }
+ul.tasks li.beat .mark::after { content: ""; position: absolute; left: 50%; top: 50%; width: 12px; height: 12px; margin: -6px 0 0 -6px;
+  border-radius: 50%; border: 1.5px solid currentColor; opacity: 0; pointer-events: none;
+  animation: attn-ring 2.4s ease-out infinite; animation-delay: calc(var(--i, 0) * .3s + .6s); }
+.past .attn-dot::after, .past .attn .mini-row, .past .attn .mini-row .mark::after, .past .attn .mini-row .mark::before,
+.past .attn .mini-row .mark svg, .past .stat.warn .num, .past .stat.open .num, .past ul.tasks li.beat,
+.past ul.tasks li.beat .mark svg, .past ul.tasks li.beat .mark::after { animation: none; }
+.past .attn-dot::after { display: none; }
+@media (prefers-reduced-motion: reduce), print {  /* never hide rows where animations do not run */
+  .attn-dot::after, .attn .mini-row, .attn .mini-row .mark::after, .attn .mini-row .mark::before, .attn .mini-row .mark svg,
+  .stat.warn .num, .stat.open .num, ul.tasks li.beat, ul.tasks li.beat .mark svg, ul.tasks li.beat .mark::after { animation: none; }
+  .attn-dot::after { display: none; }
+}
+/* Overview: few boxes, whitespace and thin lines */
+.ov-hero { padding: 6px 2px 18px; }
+.ov-hero .purpose { font-size: 18px; line-height: 1.45; margin: 0 0 6px; max-width: 70em; }
+.ov-hero .meta { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; }
+.stats { display: flex; flex-wrap: wrap; gap: 10px 44px; margin-top: 18px; }
+.stat { color: var(--text); display: block; }
+.stat:hover { text-decoration: none; }
+.stat:hover .lbl { color: var(--accent); }
+.stat .num { font-size: 26px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.stat .lbl { font-size: 12px; color: var(--muted); }
+.stat.warn .num { color: var(--warn); }
+.ov-sec { border-top: 1px solid var(--line); padding: 14px 2px 18px; min-width: 0; }
+.ov-sec h2 { font-size: 13px; font-weight: 600; margin: 0 0 8px; display: flex; gap: 8px; align-items: baseline; }
+.ov-sec h2 .n { color: var(--muted); font-weight: 400; }
+.ov-sec h2 .more-link { margin-left: auto; font-size: 12px; font-weight: 400; }
+.ov-sec h3.group:first-of-type { margin-top: 4px; }
+.ov-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 40px; }
+.ov-four { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); column-gap: 32px; }
+.ov-four .ov-sec, .ov-two .ov-sec { border-top: 1px solid var(--line); }
+.mini-row { display: flex; gap: 8px; align-items: baseline; padding: 3px 4px; border-radius: 6px; color: var(--text); min-width: 0; }
+.mini-row:hover { background: var(--accent-soft); text-decoration: none; }
+.mini-row .id { color: var(--k, var(--muted)); }
+.mini-row .mr-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mini-row .mr-why { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.bar-row { display: block; padding: 4px 0 5px; color: var(--text); }
+.bar-row:hover { text-decoration: none; }
+.bar-row:hover .bl { color: var(--accent); }
+.bar-row .bl { display: flex; gap: 8px; align-items: baseline; }
+.bar-row .bl .n { margin-left: auto; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.bar-row .help { font-size: 11px; color: var(--muted); }
+.bar-row .line { height: 3px; border-radius: 2px; margin-top: 3px; background: var(--c, var(--accent)); min-width: 2px; }
+.recent .w { display: flex; gap: 10px; align-items: baseline; padding: 3px 4px; border-radius: 6px; color: var(--text); min-width: 0; }
+.recent .w:hover { background: var(--accent-soft); text-decoration: none; }
+.recent .w .note { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent .w .ago { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.strip.mini { padding: 0; margin: 0 0 8px; }
+.strip.mini .bars { height: 48px; }
+@media (max-width: 900px) { .ov-two { grid-template-columns: minmax(0, 1fr); } .ov-four { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px) { .ov-four { grid-template-columns: minmax(0, 1fr); } .stats { gap: 10px 28px; } }
+/* Kind tags and status markers, shared by every view */
+.ktag { display: inline-block; font-size: 11px; font-weight: 600; letter-spacing: .02em; padding: 0 7px; border-radius: 9px;
+  color: var(--k, var(--muted)); background: color-mix(in srgb, var(--k, var(--muted)) 14%, transparent); white-space: nowrap; }
+.k-task { --k: var(--k-task); } .k-owner_decision { --k: var(--k-owner_decision); } .k-recommendation { --k: var(--k-recommendation); }
+.k-observed_fact { --k: var(--k-observed_fact); } .k-source_claim { --k: var(--k-source_claim); } .k-inference { --k: var(--k-inference); }
+.k-assumption { --k: var(--k-assumption); } .k-open_question { --k: var(--k-open_question); }
+.mark { display: inline-block; width: 14px; text-align: center; font-weight: 700; color: var(--muted); }
+.m-active { color: var(--ok); } .m-open { color: var(--accent); } .m-completed, .m-resolved { color: var(--ok); }
+.m-cancelled, .m-disputed, .m-blocked { color: var(--bad); } .m-provisional, .m-paused, .m-awaiting_owner { color: var(--warn); }
+.mark.pulse { animation: pulse 1.6s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .mark.pulse { animation: none; } }
+.faded { opacity: .6; } .faded:hover { opacity: 1; }
+.row-head { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
+/* Detail panel */
+.detail .head { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: baseline; }
+.detail .topics { margin: -2px 0 10px; }
+.detail .meta { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 12px; }
+.detail .meta b { font-weight: 600; }
+.chips-col { display: flex; flex-direction: column; gap: 4px; }
+.link-chip { display: flex; gap: 6px; align-items: baseline; border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px;
+  color: var(--text); min-width: 0; }
+.link-chip:hover { border-color: var(--k, var(--accent)); background: color-mix(in srgb, var(--k, var(--accent)) 10%, transparent);
+  text-decoration: none; }
+.link-chip .lc-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.link-chip .lc-why { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.chip { display: inline-block; background: var(--chip); border-radius: 10px; padding: 0 8px; margin: 1px 2px; font-size: 12px; white-space: nowrap; }
+.id { font-family: var(--mono); font-size: 12px; }
+.kind { font-size: 11px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); }
+.st-active, .st-open { color: var(--ok); } .st-superseded, .st-historical, .st-cancelled { color: var(--muted); text-decoration: line-through; }
+.st-disputed, .st-blocked { color: var(--bad); } .st-provisional, .st-paused, .st-awaiting_owner { color: var(--warn); }
+/* Records view */
+#records, #sources { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+#records.with-detail, #sources.with-detail { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
+/* Sources */
+.badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 0 7px; border-radius: 9px; white-space: nowrap;
+  color: var(--muted); background: var(--chip); }
+.badge.prepared { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.badge.failed, .badge.stale { color: var(--bad); background: color-mix(in srgb, var(--bad) 14%, transparent); }
+.result.src:hover { background: var(--accent-soft); border-left-color: var(--accent); }
+.result.src.on { background: color-mix(in srgb, var(--accent) 16%, transparent); border-left-color: var(--accent); }
+.result .where { font-family: var(--mono); font-size: 12px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.result .cited { margin-left: auto; }
+.path { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere;
+  background: var(--chip); border-radius: 6px; padding: 4px 8px; margin: 2px 0 6px; }
+.actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.actions a.button { border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; background: var(--chip); color: var(--text); }
+.actions a.button:hover { border-color: var(--accent); text-decoration: none; }
+ul.plain { list-style: none; padding: 0; margin: 2px 0; }
+ul.plain li { margin: 1px 0; }
+details.integrity summary { cursor: pointer; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+details.integrity .path { margin-top: 4px; }
+#journal { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+#journal.with-detail { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
+/* Journal */
+.wdot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--k); align-self: center; }
+.result .touched { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+.result .touched .ktag { font-family: var(--mono); font-weight: 500; }
+.strip { padding: 10px 14px; }
+.strip-head { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; margin-bottom: 6px; }
+.bars { display: flex; align-items: flex-end; gap: 2px; height: 112px; }
+.bars button.bar { flex: 1 1 0; min-width: 3px; height: 100%; padding: 0; border: 0; border-radius: 2px; background: transparent;
+  display: flex; flex-direction: column-reverse; cursor: pointer; }
+.bars button.bar:hover { background: var(--accent-soft); }
+.bars button.bar.on { background: var(--accent-soft); outline: 2px solid var(--accent); }
+.bars button.bar.off { opacity: .35; }
+.bars .seg { width: 100%; min-height: 2px; }
+/* Hover popup: drawn at once, follows the mouse, never takes the mouse; the writer split animates */
+.tip { position: fixed; z-index: 20; pointer-events: none; width: 280px; background: var(--panel); color: var(--text);
+  border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 28px rgb(0 0 0 / .22); padding: 8px 10px; font-size: 12px; }
+.tip[hidden] { display: none; }
+.tip .t-range { font-weight: 600; }
+.tip .t-total { color: var(--muted); margin-bottom: 6px; }
+.tip .t-stack { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--chip); margin-bottom: 6px; }
+.tip .t-stack > div, .tip .t-bar > div { width: 0; transition: width .35s cubic-bezier(.2, .8, .2, 1); }
+.tip .t-row { display: grid; grid-template-columns: 12px minmax(0, 1fr) 24px 70px; gap: 6px; align-items: center; padding: 1px 0;
+  transition: opacity .2s; }
+.tip .t-row.zero { opacity: .3; }
+.tip .t-row .sw { width: 10px; height: 10px; border-radius: 2px; }
+.tip .t-row .t-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tip .t-row .t-n { text-align: right; font-variant-numeric: tabular-nums; }
+.tip .t-bar { height: 6px; border-radius: 3px; background: var(--chip); overflow: hidden; }
+.tip .t-bar > div { height: 100%; }
+.tip .t-notes { border-top: 1px solid var(--line); margin-top: 6px; padding-top: 5px; }
+.tip .t-notes div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { .tip .t-stack > div, .tip .t-bar > div, .tip .t-row { transition: none; } }
+.axis { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 3px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 6px; font-size: 12px; }
+.legend button { background: none; border: 0; padding: 0 2px; display: inline-flex; gap: 5px; align-items: center; border-radius: 4px; }
+.legend button.on { font-weight: 700; text-decoration: underline; }
+.legend .sw { width: 10px; height: 10px; border-radius: 2px; background: var(--k); }
+.change { border-top: 1px solid var(--line); padding: 8px 0; }
+.change .ops { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
+.diff { margin: 4px 0 6px; }
+.diff .fname { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.del, .ins { border-radius: 4px; padding: 1px 6px; overflow-wrap: anywhere; }
+.del { background: color-mix(in srgb, var(--bad) 13%, transparent); }
+.ins { background: color-mix(in srgb, var(--ok) 13%, transparent); }
+span.del { text-decoration: line-through; text-decoration-color: color-mix(in srgb, currentColor 50%, transparent); }
+div.del, div.ins { white-space: pre-wrap; padding: 4px 8px; margin: 2px 0; }
+.diff .arrow { color: var(--muted); margin: 0 6px; }
+.diff .tag { font-size: 11px; color: var(--muted); margin-right: 4px; }
+.logentry { border-left: 3px solid var(--line); padding: 2px 0 2px 8px; margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+#sources.wide { grid-template-columns: minmax(0, 1fr); }
+#sources.wide > section:first-child { display: none; }
+.content-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 4px 0 6px; }
+.content-tools input[type=search] { flex: 1 1 220px; }
+.part { border-top: 1px solid var(--line); padding: 6px 0; }
+.part .loc { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+.part .text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.part pre.code { background: var(--chip); border-radius: 6px; padding: 6px 8px; margin: 2px 0; overflow: auto; font-size: 12px; }
+.part dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 1px 10px; margin: 2px 0; font-size: 13px; }
+.part dt { color: var(--muted); } .part dd { margin: 0; overflow-wrap: anywhere; }
+.part table td { font-size: 13px; padding: 3px 6px; }
+.src-chip { display: inline-flex; gap: 6px; align-items: baseline; border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px;
+  margin: 0 4px 4px 0; color: var(--text); }
+.src-chip:hover { border-color: var(--accent); background: var(--accent-soft); text-decoration: none; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--panel); font-weight: 600; }
+button.link { background: none; border: 0; padding: 0 4px; color: var(--accent); font-size: 12px; }
+button.link:hover { text-decoration: underline; }
+/* Filter bar: what is filtered now; a click opens the filter modal */
+.filterbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 8px; padding: 5px 8px; margin-bottom: 10px; cursor: pointer; }
+.filterbar:hover, .filterbar:focus-visible { border-color: var(--accent); outline: none; }
+.filterbar .fb-label { font-weight: 600; margin-right: 2px; }
+.filterbar .count { margin-left: auto; white-space: nowrap; }
+.fchip { display: inline-flex; align-items: baseline; gap: 4px; background: var(--accent-soft); color: var(--accent);
+  border-radius: 10px; padding: 0 2px 0 8px; font-size: 12px; max-width: 100%; }
+.fchip b { font-weight: 600; }
+.fchip .vals { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fchip button.x { background: none; border: 0; border-radius: 8px; padding: 0 5px; color: inherit; line-height: 18px; }
+.fchip button.x:hover { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+/* Filter modal */
+dialog.filters { width: min(1040px, calc(100vw - 32px)); max-height: calc(100vh - 48px); padding: 0; border: 1px solid var(--line);
+  border-radius: 10px; background: var(--panel); color: var(--text); box-shadow: 0 12px 40px rgb(0 0 0 / .25); }
+dialog.filters[open] { display: flex; flex-direction: column; }
+dialog.filters::backdrop { background: rgb(0 0 0 / .35); }
+.filters .fhead, .filters .ffoot { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 10px 16px; }
+.filters .fhead { border-bottom: 1px solid var(--line); }
+.filters .fhead h2 { font-size: 16px; margin: 0; }
+.filters .fhead .close { margin-left: auto; }
+.filters .ffoot { border-top: 1px solid var(--line); }
+.filters .ffoot .grow { flex: 1; }
+.filters .fbody { overflow: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 16px; }
+.fgroup { border: 0; padding: 0; margin: 0; min-width: 0; }
+.fgroup legend { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); padding: 0; margin-bottom: 4px; }
+.fgroup legend button.link { text-transform: none; letter-spacing: 0; }
+.fgroup .opts { display: flex; flex-wrap: wrap; gap: 6px; }
+.fgroup button.opt { display: inline-flex; gap: 8px; align-items: baseline; border-radius: 16px; padding: 3px 12px;
+  background: var(--panel); border: 1px solid var(--line); --c: var(--k, var(--accent)); }
+.fgroup button.opt:hover { border-color: var(--c); background: color-mix(in srgb, var(--c) 10%, transparent); }
+.fgroup button.opt .n { color: var(--muted); font-size: 12px; }
+.fgroup button.opt.zero { opacity: .45; }
+.fgroup button.opt[aria-pressed="true"] { background: var(--c); border-color: var(--c); color: var(--panel); font-weight: 600; opacity: 1; }
+.fgroup button.opt[aria-pressed="true"] .n { color: inherit; opacity: .85; }
+.fgroup button.opt[hidden] { display: none; }
+.fgroup input[type=search] { width: min(100%, 320px); margin-bottom: 6px; }
+.fgroup .dates { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.fgroup .dates label { display: flex; gap: 6px; align-items: center; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+.toolbar input[type=search] { flex: 1 1 260px; }
+.result { border-bottom: 1px solid var(--line); border-left: 3px solid transparent; padding: 8px 4px 8px 6px; cursor: pointer; }
+/* Hover and the open record take the colour of the record's kind */
+.result:hover { background: color-mix(in srgb, var(--k, var(--accent)) 9%, transparent); border-left-color: var(--k, var(--accent)); }
+.result.on { background: color-mix(in srgb, var(--k, var(--accent)) 16%, transparent); border-left-color: var(--k, var(--accent)); }
+.result .title { font-weight: 600; }
+.result .snip { color: var(--muted); font-size: 13px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+#detail { min-width: 0; }
+.detail { position: sticky; top: calc(var(--hdr, 56px) + 12px); max-height: calc(100vh - var(--hdr, 56px) - 24px); overflow: auto; }
+.detail h2 { font-size: 17px; margin: 4px 0 8px; }
+.field { margin: 8px 0; }
+.field > .name { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.field > .value { white-space: pre-wrap; overflow-wrap: anywhere; }
+.timeline .entry { border-left: 2px solid var(--line); padding: 2px 0 8px 10px; margin-left: 4px; }
+.timeline .entry .when { font-size: 12px; color: var(--muted); }
+pre.json { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; background: var(--chip); padding: 6px 8px; border-radius: 6px; margin: 4px 0; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; border-bottom: 1px solid var(--line); padding: 6px 8px; vertical-align: top; }
+th { font-size: 12px; color: var(--muted); font-weight: 600; }
+#loader { max-width: 640px; margin: 10vh auto; text-align: center; }
+#drop { border: 2px dashed var(--line); border-radius: 12px; padding: 32px; margin: 16px 0; }
+#drop.over { border-color: var(--accent); background: var(--accent-soft); }
+.errors { color: var(--bad); text-align: left; }
+@media (max-width: 560px) { .quarters { grid-template-columns: minmax(0, 1fr); } #meta { display: none; } #tmbtn { margin-left: auto; }
+  /* name and the two buttons on the first row, the tabs on the next */
+  header h1 { order: 0; } #tmbtn { order: 1; } #theme { order: 2; } nav { order: 3; flex: 1 0 100%; } #stale { order: 4; } #subbar { order: 5; }
+  .tm .tm-label { display: none; }
+  #subbar input[type=date] { display: none; } }
+@media (max-width: 900px) {
+  .halves { grid-template-columns: minmax(0, 1fr); }
+  .quarters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #records, #records.with-detail, #sources, #sources.with-detail, #journal, #journal.with-detail { grid-template-columns: minmax(0, 1fr); }
+  #detail { order: -1; } .detail { position: static; max-height: none; }
+}
+/* ---- Terminal look: square corners everywhere (only the signal dots and rings stay round), inverse highlights,
+   small-caps headings, outlined tags. Placed last so it wins over the rules above. */
+*, *::before, *::after { border-radius: 0 !important; }
+.attn-dot, .attn-dot::after, .attn .mini-row .mark::before, .attn .mini-row .mark::after, ul.tasks li.beat .mark::after,
+.wdot, .legend .sw { border-radius: 50% !important; }
+header { background: var(--bg); border-bottom: 1px solid var(--line); }
+header h1::before { content: "\276F"; color: var(--accent); margin-right: 2px; }
+nav a { border: 1px solid transparent; }
+nav a:hover { border-color: var(--line); text-decoration: none; }
+nav a.on { background: var(--accent); color: var(--bg); font-weight: 700; }
+button { background: transparent; border-color: var(--line); }
+button:hover { border-color: var(--accent); color: var(--accent); }
+button.primary { background: var(--accent); color: var(--bg); }
+#tmbtn[aria-pressed="true"] { background: var(--accent); color: var(--bg); }
+input[type=search], input[type=date], select { background: var(--bg); border-color: var(--line); }
+input[type=search]:focus, select:focus, input[type=date]:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+.card, .tm-panel, .detail, .tip, dialog.filters { background: var(--panel); border-color: var(--line); }
+.ov-sec h2, .card h2:not(.detail h2), .field > .name, h3.group { text-transform: uppercase; letter-spacing: .07em; font-size: 11px; }
+.ov-sec h2 { color: var(--muted); }
+.ov-sec h2 .n { color: var(--text); }
+.ktag { background: transparent; border: 1px solid color-mix(in srgb, var(--k, var(--muted)) 70%, transparent); padding: 0 5px; line-height: 16px; }
+.badge { border: 1px solid currentColor; background: transparent; padding: 0 5px; }
+.chip { background: transparent; border: 1px solid var(--line); }
+.result.on { outline: 1px solid var(--k, var(--accent)); outline-offset: -1px; }
+.mini-row:hover, .recent .w:hover, .result:hover { outline: 1px solid var(--line); outline-offset: -1px; }
+.topic-card { background: transparent; border-color: var(--line); }
+.stat .num { font-weight: 700; }
+::selection { background: var(--accent); color: var(--bg); }
+/* ---- Appear: items slide up into place, staggered, each with one glitch from a palette (see appear()).
+   Individual properties (translate, filter, text-shadow, clip-path) so the effects combine with the slide. */
+@keyframes ap-up { from { opacity: 0; transform: translateY(9px); } to { opacity: 1; transform: none; } }
+@keyframes gl-rgb { 0% { text-shadow: -3px 0 rgb(255 40 90 / .85), 3px 0 rgb(0 220 255 / .85); }
+  30% { text-shadow: 2px 0 rgb(255 40 90 / .85), -2px 0 rgb(0 220 255 / .85); }
+  60% { text-shadow: -1px 0 rgb(255 40 90 / .6), 1px 0 rgb(0 220 255 / .6); } 100% { text-shadow: none; } }
+@keyframes gl-slice { 0% { clip-path: inset(12% 0 58% 0); translate: -7px 0; } 18% { clip-path: inset(55% 0 15% 0); translate: 6px 0; }
+  36% { clip-path: inset(0 0 78% 0); translate: -4px 0; } 54% { clip-path: inset(68% 0 0 0); translate: 3px 0; }
+  72% { clip-path: inset(30% 0 40% 0); translate: -2px 0; } 90%, 100% { clip-path: inset(0); translate: 0 0; } }
+@keyframes gl-flicker { 0% { filter: opacity(.2); } 15% { filter: opacity(1); } 25% { filter: opacity(.15); } 40% { filter: opacity(1); }
+  55% { filter: opacity(.5); } 70%, 100% { filter: opacity(1); } }
+@keyframes gl-scan { from { top: 0; opacity: 1; } to { top: 100%; opacity: 0; } }
+@keyframes bar-grow { from { transform: scaleY(0); } }
+.appear { animation: ap-up .4s cubic-bezier(.2, .7, .2, 1) both; animation-delay: var(--ad, 0ms); }
+.appear.gl-rgb { animation: ap-up .4s cubic-bezier(.2, .7, .2, 1) both, gl-rgb .36s steps(3) both; animation-delay: var(--ad, 0ms); }
+.appear.gl-slice { animation: ap-up .4s cubic-bezier(.2, .7, .2, 1) both, gl-slice .32s steps(1) both; animation-delay: var(--ad, 0ms); }
+.appear.gl-flicker { animation: ap-up .4s cubic-bezier(.2, .7, .2, 1) both, gl-flicker .42s steps(1) both; animation-delay: var(--ad, 0ms); }
+.appear.gl-scan { position: relative; }
+.appear.gl-scan::after { content: ""; position: absolute; left: 0; right: 0; height: 2px; background: var(--accent); pointer-events: none;
+  box-shadow: 0 0 8px var(--accent); animation: gl-scan .45s ease-out both; animation-delay: var(--ad, 0ms); }
+.bars.grow button.bar { transform-origin: bottom; animation: bar-grow .5s cubic-bezier(.2, .7, .2, 1) both;
+  animation-delay: calc(var(--ad, 0ms) + var(--bi, 0) * 14ms); }
+@media (prefers-reduced-motion: reduce) { .appear, .appear::after, .bars.grow button.bar { animation: none !important; } }
+#intro { position: fixed; inset: 0; z-index: 50; width: 100vw; height: 100vh; background: var(--bg); cursor: pointer; transition: opacity .3s; }
+#intro.out { opacity: 0; pointer-events: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span id="project">Fist KB</span> <span class="brand">Fist KB</span></h1>
+  <nav id="tabs">
+    <a data-view="overview" href="#overview">Overview</a>
+    <a data-view="records" href="#records">Records</a>
+    <a data-view="sources" href="#sources">Sources</a>
+    <a data-view="journal" href="#journal">Journal</a>
+  </nav>
+  <span id="stale"></span>
+  <span id="meta">Loading…</span>
+  <button id="tmbtn" title="Time machine: the KB at an earlier revision" aria-pressed="false"></button>
+  <button id="theme" title="Switch dark / light">◐</button>
+  <div id="subbar"></div>
+</header>
+<main id="app">
+  <section id="loader" hidden>
+    <h2>Open a KnowledgeBase folder</h2>
+    <p class="muted">A page opened straight from disk may not read the KB files beside it. Start the viewer with
+      the launcher in the KnowledgeBase folder instead: double-click <code>open-kb-viewer.cmd</code> on Windows, or
+      run <code>sh open-kb-viewer.sh</code> on Linux and macOS (<code>fist-kb admin viewer install</code> adds it).
+      Or choose the KnowledgeBase folder here; the files are read in this browser only, nothing is uploaded.</p>
+    <div id="drop">
+      <p>Drop the KnowledgeBase folder here, or</p>
+      <input type="file" id="pick" webkitdirectory multiple>
+    </div>
+    <div id="load-errors" class="errors"></div>
+  </section>
+  <section id="view"></section>
+</main>
+<script>
+"use strict";
+// ------------------------------------------------------------------ helpers
+const $ = (sel, root = document) => root.querySelector(sel);
+const ID_RE = /\b(?:DEC|FACT|CLAIM|TASK|REC|Q|INF|ASM)-\d{4,}\b/g;
+const SRC_RE = /^SRC-\d{4,}$/;
+const LINK_FIELDS = ["related", "basis", "rules", "supersedes", "superseded_by"];
+const VIEW_ORDER = ["status", "statement", "step", "next", "stop", "rules", "resolution", "action", "applicability",
+  "quote", "evidence", "limits", "claimant", "basis", "options", "topics", "related", "sources", "superseded_by",
+  "supersedes", "origin", "created_by", "created_at", "updated_at", "created_rev", "updated_rev"];
+const KIND_ORDER = ["task", "owner_decision", "recommendation", "observed_fact", "source_claim", "inference",
+  "assumption", "open_question"];
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value == null || value === false) continue;
+    if (key === "class") node.className = value;
+    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value === true ? "" : value);
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child == null || child === false) continue;
+    node.append(child instanceof Node ? child : String(child));  // strings become text nodes, never HTML
+  }
+  return node;
+}
+const asList = v => v == null ? [] : Array.isArray(v) ? v : [v];
+const uniq = list => [...new Set(list)];
+const fmtDate = s => typeof s === "string" ? s.replace("T", " ").replace(/(:\d\d)(\.\d+)?(\+00:00|Z)$/, "$1 UTC") : "";
+// One colour per person for the whole page (activity graph, creators, journal). Assigned when the data loads,
+// most active first, so the main people get the clearest colours; later names take the next free colour.
+const PERSON_COLORS = ["#4e79a7", "#f28e2b", "#59a14f", "#b07aa1", "#e15759", "#76b7b2", "#c9a227", "#9c755f", "#ff9da7", "#8c8c8c"];
+function personColor(name) {
+  const people = KB.people;
+  if (!people.has(name)) people.set(name, PERSON_COLORS[people.size % PERSON_COLORS.length]);
+  return people.get(name);
+}
+// Line-art role icons (24×24, stroked in currentColor), picked from the name. Built as SVG nodes, never as HTML text.
+const ICONS = {
+  owner: ["M3 8l4.5 4L12 5l4.5 7L21 8l-2 11H5z"],
+  planner: ["c:12,12,9", "M15.5 8.5l-2 5-5 2 2-5z"],
+  builder: ["M14.7 6.3a4 4 0 0 0 5 5L12 19a2.1 2.1 0 0 1-3-3l7.7-7.7z", "M14.7 6.3L17.5 3.5a4 4 0 0 0-2.8 2.8z"],
+  reviewer: ["c:11,11,6", "M20 20l-4.5-4.5"],
+  docs: ["M4 20h4L19 9l-4-4L4 16z", "M13 7l4 4"],
+  research: ["M9 3h6", "M10 3v6l-5 9a2 2 0 0 0 1.8 3h10.4a2 2 0 0 0 1.8-3l-5-9V3", "M7.5 15h9"],
+  agent: ["r:4,8,16,12,3", "M12 4v4", "c:12,3,1", "c:9,14,1", "c:15,14,1"],
+  file: ["M6 3h8l4 4v14H6z", "M14 3v4h4"],
+  person: ["c:12,8,4", "M4 21c0-4 3.6-6 8-6s8 2 8 6"],
+  history: ["M3 12a9 9 0 1 0 2.6-6.4", "M3 4v4.5h4.5", "M12 7.5v4.5l3 2"],
+};
+function roleOf(name) {
+  const n = String(name || "").toLowerCase();
+  if (/\.[a-z0-9]{1,5}$/.test(n) || /^src-\d/.test(n)) return "file";
+  if (/owner/.test(n)) return "owner";
+  if (/plan/.test(n)) return "planner";
+  if (/build|develop|dev\b|coder|engineer|implement/.test(n)) return "builder";
+  if (/review|test|qa\b|check|audit/.test(n)) return "reviewer";
+  if (/doc|writer|editor/.test(n)) return "docs";
+  if (/research|analy/.test(n)) return "research";
+  if (/agent|bot\b|claude|codex|gpt|assistant|\bai\b/.test(n)) return "agent";
+  return "person";
+}
+function icon(role) {
+  const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg");
+  for (const [k, v] of Object.entries({ viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "1.8",
+    "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" })) svg.setAttribute(k, v);
+  for (const d of ICONS[role] || ICONS.person) {
+    let node;
+    if (d.startsWith("c:")) {
+      const [cx, cy, r] = d.slice(2).split(",");
+      node = document.createElementNS(ns, "circle");
+      Object.entries({ cx, cy, r }).forEach(([k, v]) => node.setAttribute(k, v));
+    } else if (d.startsWith("r:")) {
+      const [x, y, width, height, rx] = d.slice(2).split(",");
+      node = document.createElementNS(ns, "rect");
+      Object.entries({ x, y, width, height, rx }).forEach(([k, v]) => node.setAttribute(k, v));
+    } else { node = document.createElementNS(ns, "path"); node.setAttribute("d", d); }
+    svg.append(node);
+  }
+  return svg;
+}
+const personTag = (name, bold) => el("span", { class: "person", style: `--pc: ${personColor(name || "?")}`, title: `${name || "?"} (${roleOf(name)})` },
+  icon(roleOf(name)), el(bold ? "b" : "span", { class: "pname" }, name || "?"));
+const fmtAgo = at => {
+  const t = Date.parse(at);
+  if (!t) return "";
+  const s = Math.round((Date.now() - t) / 1000);
+  if (s < 0) return fmtDate(at);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  if (s < 30 * 86400) return `${Math.round(s / 86400)} days ago`;
+  return fmtDate(at).slice(0, 10);
+};
+// ---- "since your last visit": the revision this browser last marked as seen, per KB page (localStorage only).
+const SEEN_KEY = () => `fist-kb-viewer-seen:${location.pathname}`;
+function seenInit() {
+  KB.seen = null;
+  let stored = null;
+  try { stored = Number(localStorage.getItem(SEEN_KEY())) || null; } catch (e) { return; }  // storage blocked: no marks
+  if (stored == null || stored > KB.revision) { markSeen(); return; }  // first visit (or another KB): start from now
+  if (stored < KB.revision) KB.seen = stored;
+}
+function markSeen() {
+  KB.seen = null;
+  try { localStorage.setItem(SEEN_KEY(), String(KB.revision)); } catch (e) { /* storage blocked */ }
+}
+const newness = r => KB.seen == null || !r ? "" : (r.created_rev ?? 0) > KB.seen ? "new" : (r.updated_rev ?? 0) > KB.seen ? "changed" : "";
+const newBadge = r => { const n = newness(r); return n ? el("span", { class: `badge ${n}`, title: `${n} since revision ${KB.seen}` }, n) : null; };
+
+function strings(value, out = []) {  // every string inside a value, for search
+  if (typeof value === "string") out.push(value);
+  else if (Array.isArray(value)) value.forEach(v => strings(v, out));
+  else if (value && typeof value === "object") Object.values(value).forEach(v => strings(v, out));
+  return out;
+}
+
+// ------------------------------------------------------------------ state
+const KB = { core: {}, records: [], sources: [], journal: null, byId: new Map(), srcById: new Map(),
+  out: new Map(), back: new Map(), srcUse: new Map(), from: "", revision: 0, live: false };
+
+function parseJsonl(text, name, errors) {
+  const rows = [];
+  text.split(/\r?\n/).forEach((line, i) => {
+    if (!line.trim()) return;
+    try { rows.push(JSON.parse(line)); } catch (e) { errors.push(`${name} line ${i + 1}: ${e.message}`); }
+  });
+  return rows;
+}
+
+function index(data) {
+  Object.assign(KB, { core: data.core || {}, records: data.records || [], sources: data.sources || [],
+    journal: data.journal || null, from: data.from, revision: data.revision ?? data.core?.revision ?? 0,
+    live: !!data.live, files: data.files || null, srcContent: new Map() });
+  KB.byId = new Map(KB.records.map(r => [r.id, r]));
+  KB.srcById = new Map(KB.sources.map(s => [s.source_id, s]));
+  KB.out = new Map(); KB.back = new Map(); KB.srcUse = new Map();
+  const addLink = (from, to, why) => {
+    if (from === to || !KB.byId.has(to)) return;
+    if (!KB.out.has(from)) KB.out.set(from, new Map());
+    if (!KB.back.has(to)) KB.back.set(to, new Map());
+    const a = KB.out.get(from), b = KB.back.get(to);
+    a.set(to, uniq([...(a.get(to) || []), why])); b.set(from, uniq([...(b.get(from) || []), why]));
+  };
+  for (const r of KB.records) {
+    for (const f of LINK_FIELDS) asList(r[f]).forEach(id => addLink(r.id, id, f));
+    asList(r.resolution?.ids).forEach(id => addLink(r.id, id, "resolution"));
+    for (const s of strings(Object.entries(r).filter(([k]) => k !== "id" && !LINK_FIELDS.includes(k)).map(([, v]) => v)))
+      for (const m of s.matchAll(ID_RE)) addLink(r.id, m[0], "mentioned");
+    for (const sid of asList(r.sources)) KB.srcUse.set(sid, [...(KB.srcUse.get(sid) || []), r.id]);
+    r._creators = uniq([r.origin?.by, r.created_by, r.claimant].filter(v => typeof v === "string" && v.trim()));
+    r._text = strings(r).join("\n").toLowerCase();
+    r._day = (r.updated_at || "").slice(0, 10);
+  }
+  KB.people = new Map();
+  const creators = tally(KB.records.flatMap(r => r._creators));
+  [KB.core.owner, ...[...creators.keys()].sort((a, b) => creators.get(b) - creators.get(a) || a.localeCompare(b))]
+    .filter(Boolean).forEach(personColor);
+  if (KB.journal) indexJournal(KB.journal);
+}
+
+function indexJournal(entries) {
+  KB.journal = entries;
+  KB.journalById = new Map();
+  for (const e of entries) {
+    const ids = e.type === "write" ? uniq(asList(e.ops).map(op => op && op.id).filter(Boolean)) : [e.id];
+    for (const id of ids) if (id) KB.journalById.set(id, [...(KB.journalById.get(id) || []), e]);
+  }
+}
+
+// ------------------------------------------------------------------ loading
+// Served (by kb-viewer-server.py): the KB's own files, fetched beside the page. Otherwise, e.g. opened from disk,
+// the user picks or drops the KnowledgeBase folder.
+async function fetchText(name) {
+  const response = await fetch(name, { cache: "no-store" });
+  if (!response.ok) throw new Error(`${name}: HTTP ${response.status}`);
+  return response.text();
+}
+
+async function loadLive() {
+  const errors = [];
+  const core = JSON.parse(await fetchText("core.json"));
+  const [records, sources] = await Promise.all([fetchText("records.jsonl"), fetchText("sources.json")]);
+  return { core, records: parseJsonl(records, "records.jsonl", errors), sources: JSON.parse(sources).sources || [],
+    revision: core.revision, from: "live files", errors, live: true };
+}
+
+async function loadFolder(files) {
+  const errors = [], byName = new Map();
+  for (const f of files) byName.set((f.webkitRelativePath || f.name).split("/").pop(), f);
+  const need = ["core.json", "records.jsonl", "sources.json"];
+  const missing = need.filter(n => !byName.has(n));
+  if (missing.length) throw new Error(`Not a KnowledgeBase folder: missing ${missing.join(", ")}`);
+  const core = JSON.parse(await byName.get("core.json").text());
+  const data = { core, records: parseJsonl(await byName.get("records.jsonl").text(), "records.jsonl", errors),
+    sources: JSON.parse(await byName.get("sources.json").text()).sources || [], revision: core.revision,
+    from: "picked folder", errors, files: byName };
+  if (byName.has("journal.jsonl")) data.journal = parseJsonl(await byName.get("journal.jsonl").text(), "journal.jsonl", errors);
+  return data;
+}
+
+function loadJournal() {  // lazily: the journal can be much larger than the records
+  if (KB.journal) return Promise.resolve(KB.journal);
+  if (KB.journalPromise) return KB.journalPromise;
+  KB.journalPromise = (async () => {
+    if (!KB.live) throw new Error("journal.jsonl was not in the picked folder");
+    indexJournal(parseJsonl(await fetchText("journal.jsonl"), "journal.jsonl", []));
+    return KB.journal;
+  })();
+  KB.journalPromise.catch(() => { KB.journalPromise = null; });
+  return KB.journalPromise;
+}
+
+// Prepared text of one source: {status, rows}, read from prepared/… beside the page or in the picked folder.
+// Checked like fist-kb does: the bytes must match the recorded hash and the meta row this source; "changed" shows
+// no text. "unchecked" where the browser offers no hashing (pages opened from disk in some browsers).
+async function sha256Hex(bytes) {
+  if (!globalThis.crypto?.subtle) return null;
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return [...digest].map(b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+async function checkPrepared(source, bytes, path) {
+  const text = new TextDecoder().decode(bytes), rows = parseJsonl(text, path, []);
+  const digest = await sha256Hex(bytes), prep = source.preparation || {}, meta = rows[0] || {};
+  if (digest === null) return { status: "unchecked", rows };
+  const bound = digest === String(prep.prepared_sha256 || "").toUpperCase() && meta.type === "meta"
+    && meta.source_id === source.source_id && String(meta.source_sha256 || "").toUpperCase() === String(source.sha256 || "").toUpperCase();
+  return bound ? { status: "ok", rows } : { status: "changed", rows: [] };
+}
+function loadSourceContent(id) {
+  if (KB.srcContent.has(id)) return KB.srcContent.get(id);
+  const source = KB.srcById.get(id) || {}, path = source.preparation?.path || "";
+  const promise = (async () => {
+    if (!/^prepared\/[^/\\]+$/.test(path)) return { status: "missing", rows: [] };  // only files in prepared/
+    if (KB.files) {
+      const file = KB.files.get(path.split("/").pop());
+      if (!file) throw new Error(`${path} was not in the picked folder`);
+      return checkPrepared(source, await file.arrayBuffer(), path);
+    }
+    const response = await fetch(path.split("/").map(encodeURIComponent).join("/"), { cache: "no-store" });
+    if (response.status === 404) return { status: "missing", rows: [] };
+    if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`);
+    return checkPrepared(source, await response.arrayBuffer(), path);
+  })();
+  promise.catch(() => KB.srcContent.delete(id));
+  KB.srcContent.set(id, promise);
+  return promise;
+}
+
+// ---- intro: the project name assembled from dots and lines, with a typed status line. About 2 s; a click or any
+// key skips it; never shown with reduced motion. Drawn on one canvas over the page, then faded out and removed.
+// ---- appear: staggered slide-up plus one glitch per item from a palette. Picked from the item's text, so
+// neighbours differ but an item always gets the same one. Each channel (a list, a detail panel...) only replays
+// when its key changes (new page, search, filter, record), not when the same content is drawn again.
+const GLITCHES = ["plain", "plain", "plain", "scramble", "scramble", "rgb", "slice", "flicker", "scan"];
+const GLYPHS = "▓▒░█<>/\\|=+*#%&$@01xX";
+const appeared = new Map();  // channel -> { key, at }
+let appearQuiet = false;     // set while the time machine draws the past or plays
+function appear(items, channel, key) {
+  items = items.filter(Boolean);
+  if (!items.length || appearQuiet || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const now = performance.now(), last = appeared.get(channel);
+  if (channel && key != null) {
+    // Same content drawn again (a row clicked, a re-render): no replay, unless its entrance is still running.
+    if (last && last.key === key && now - last.at > 700) return;
+    if (!last || last.key !== key) appeared.set(channel, { key, at: now });
+  }
+  const lead = Math.max(0, (KB.introUntil || 0) - now);  // the first entrance waits for the intro
+  items.slice(0, 40).forEach((node, i) => {
+    const delay = lead + i * 32, text = node.textContent || "";
+    let h = i;
+    for (let k = 0; k < Math.min(text.length, 24); k++) h = (h * 31 + text.charCodeAt(k)) >>> 0;
+    const fx = GLITCHES[h % GLITCHES.length];
+    node.style.setProperty("--ad", `${delay}ms`);
+    node.classList.add("appear");
+    if (fx === "scramble") scramble(node, delay);
+    else if (fx !== "plain") node.classList.add(`gl-${fx}`);
+    setTimeout(() => node.classList.remove("appear", `gl-${fx}`), delay + 900);  // leave nothing behind
+  });
+}
+// Decode effect: the item's title shows random glyphs that resolve left to right. Only plain text titles
+// (no highlights inside), and the original text is always put back.
+function scramble(node, delay) {
+  const target = [node.querySelector(".title, .mr-title, .note, .lc-title, .topic-title, h2, .p-title"), node]
+    .find(t => t && t.childNodes.length && [...t.childNodes].some(c => c.nodeType === 3 && c.textContent.trim()));
+  const tn = target && [...target.childNodes].find(c => c.nodeType === 3 && c.textContent.trim().length > 2);
+  if (!tn || tn.textContent.length > 90) return node.classList.add("gl-rgb");
+  const original = tn.textContent, steps = 12;
+  let step = 0, timer = 0;
+  const frame = () => {
+    step++;
+    const shown = Math.floor((step / steps) * original.length);
+    tn.textContent = [...original].map((ch, i) => i < shown || ch === " " ? ch : GLYPHS[(Math.random() * GLYPHS.length) | 0]).join("");
+    if (step >= steps) { clearInterval(timer); tn.textContent = original; }
+  };
+  setTimeout(() => {
+    if (!tn.isConnected) return;
+    tn.textContent = original.replace(/\S/g, () => GLYPHS[(Math.random() * GLYPHS.length) | 0]);
+    timer = setInterval(() => { if (!tn.isConnected) { clearInterval(timer); tn.textContent = original; return; } frame(); }, 28);
+  }, delay);
+}
+const listKey = (view, params) => { const p = new URLSearchParams(params); p.delete("open"); return `${view}?${p}`; };
+
+const INTRO_PACE = 1.25;  // stretches every intro timing at once (1 = fastest tried, about 1.3 s in all)
+function intro(name) {
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const W = innerWidth, H = innerHeight, dpr = devicePixelRatio || 1;
+  const c = el("canvas", { id: "intro", "aria-hidden": "true" }), ctx = c.getContext("2d");
+  c.width = W * dpr; c.height = H * dpr;
+  ctx.scale(dpr, dpr);
+  document.body.append(c);
+  const css = getComputedStyle(document.documentElement), v = n => css.getPropertyValue(n).trim();
+  const [bg, accent, text, muted] = ["--bg", "--accent", "--text", "--muted"].map(v);
+  const font = getComputedStyle(document.body).fontFamily;
+  // Sample the name, drawn large off screen, on a grid: every filled grid cell becomes a dot.
+  const fs = Math.max(28, Math.min(130, Math.floor((W * .86) / (name.length * .62))));
+  const off = document.createElement("canvas"), octx = off.getContext("2d");
+  off.width = W; off.height = Math.ceil(fs * 1.3);
+  octx.font = `700 ${fs}px ${font}`; octx.textAlign = "center"; octx.textBaseline = "top";
+  octx.fillText(name, W / 2, fs * .1);
+  const px = octx.getImageData(0, 0, off.width, off.height).data;
+  let step = Math.max(2, Math.round(fs / 24)), pts;  // a fine grid: many small points
+  for (;;) {
+    pts = [];
+    for (let y = 0; y < off.height; y += step) for (let x = 0; x < W; x += step) if (px[(y * W + x) * 4 + 3] > 140) pts.push([x, y]);
+    if (pts.length <= 2600) break;
+    step++;
+  }
+  // Tiny points spread at random over the screen drift a little toward the viewer (just a hint of forward
+  // movement), then glide into their place in the title. Only points: no lines.
+  const top = H / 2 - off.height / 2 - 16, cx = W / 2, cy = H / 2, size = Math.max(1, Math.min(1.6, step * .4));
+  const dots = pts.map(([x, y]) => ({ tx: x, ty: y + top, X: (Math.random() - .5) * W * 1.05, Y: (Math.random() - .5) * H * 1.05,
+    z: 1.12 + Math.random() * .1, d: Math.random() * 60 * INTRO_PACE }));
+  const line = `fist kb · revision ${KB.revision} · ${KB.records.length} records`;
+  // One smooth curve per point (quadratic Bézier): from its start, bending out toward the viewer (the control point
+  // is the start pushed forward), into its place in the title. Eased in and out, so the turn has no stop or jerk.
+  const clamp = t => Math.min(1, Math.max(0, t)), inOut = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  const T = INTRO_PACE, t0 = performance.now(), FORWARD = .88, MOVE = 420 * T, END = 1000 * T;
+  KB.introUntil = t0 + END + 200 * T;  // the page's first entrance starts as the intro fades
+  let done = false, frame = 0;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    cancelAnimationFrame(frame);
+    c.style.transition = `opacity ${.3 * T}s`;
+    KB.introUntil = Math.min(KB.introUntil, performance.now() + 150);  // skipped: let the page come in now
+    c.classList.add("out");
+    setTimeout(() => c.remove(), 350 * T);
+    removeEventListener("keydown", finish, true);
+  };
+  c.addEventListener("pointerdown", finish);
+  addEventListener("keydown", finish, true);
+  setTimeout(finish, END + 400);  // ends even if the browser draws no frames (e.g. a tab opened in the background)
+  const draw = now => {
+    const ms = now - t0;
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+    for (const p of dots) {
+      const e = inOut(clamp((ms - p.d) / MOVE)), u = 1 - e;
+      const x0 = cx + p.X / p.z, y0 = cy + p.Y / p.z, xc = cx + p.X / FORWARD, yc = cy + p.Y / FORWARD;
+      const x = u * u * x0 + 2 * u * e * xc + e * e * p.tx, y = u * u * y0 + 2 * u * e * yc + e * e * p.ty;
+      const s0 = size * .8 / p.z, s = s0 + (size - s0) * e;
+      ctx.globalAlpha = .3 + .7 * e;
+      ctx.fillStyle = e >= 1 ? text : accent;
+      ctx.fillRect(x - s / 2, y - s / 2, s, s);
+    }
+    ctx.globalAlpha = 1;
+    // the status line types out under the name, with a block cursor
+    const typed = line.slice(0, Math.max(0, Math.floor((ms - 250 * T) / (11 * T))));
+    ctx.font = `13px ${font}`; ctx.textAlign = "center"; ctx.textBaseline = "top"; ctx.fillStyle = muted;
+    const cursor = Math.floor(ms / 400) % 2 ? "█" : " ";
+    ctx.fillText(`${typed}${cursor}`, W / 2, top + off.height + 22);
+    if (ms >= END) return finish();
+    frame = requestAnimationFrame(draw);
+  };
+  frame = requestAnimationFrame(draw);
+}
+
+function showLoader(message) {
+  $("#loader").hidden = false; $("#view").hidden = true;
+  $("#meta").textContent = "No data loaded";
+  if (message) $("#load-errors").textContent = message;
+}
+
+function started(data) {
+  index(data);
+  $("#loader").hidden = true; $("#view").hidden = false;
+  // The project's folder name: from the KB's binding (its parent folder), else from this page's own location.
+  const parts = p => String(p || "").split(/[\\/]+/).filter(Boolean);
+  const fromPage = parts(decodeURIComponent(location.pathname)).slice(0, -1);  // …/<project>/KnowledgeBase/kb-viewer.html
+  const project = parts(KB.core.binding?.root).pop() || (fromPage.length > 1 ? fromPage[fromPage.length - 2] : "");
+  $("#project").textContent = project || "Fist KB";
+  $(".brand").hidden = !project;
+  document.title = project ? `${project} – Fist KB` : "Fist KB";
+  if (!KB.introShown) { KB.introShown = true; intro(project || "Fist KB"); }
+  seenInit();
+  $("#meta").textContent = `revision ${KB.revision} · ${KB.records.length} records · ${data.from}`;
+  if (data.errors?.length) $("#stale").textContent = `${data.errors.length} unreadable line(s) skipped`;
+  route();
+}
+
+async function boot() {
+  if (!location.protocol.startsWith("http")) return showLoader();
+  try { started(await loadLive()); }
+  catch (e) { showLoader(`Could not read the KB files beside this page: ${e.message}`); }
+}
+
+for (const target of [$("#drop")]) {
+  target.addEventListener("dragover", e => { e.preventDefault(); target.classList.add("over"); });
+  target.addEventListener("dragleave", () => target.classList.remove("over"));
+  target.addEventListener("drop", async e => {
+    e.preventDefault(); target.classList.remove("over");
+    const files = [];
+    const walk = entry => new Promise(resolve => {
+      if (entry.isFile) entry.file(f => { files.push(f); resolve(); }, () => resolve());
+      else if (entry.isDirectory) {
+        const reader = entry.createReader(), all = [];
+        const more = () => reader.readEntries(async batch => {
+          if (!batch.length) { await Promise.all(all.map(walk)); resolve(); } else { all.push(...batch); more(); }
+        }, () => resolve());
+        more();
+      } else resolve();
+    });
+    await Promise.all([...e.dataTransfer.items].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean).map(walk));
+    openFiles(files.length ? files : [...e.dataTransfer.files]);
+  });
+}
+$("#pick").addEventListener("change", e => openFiles([...e.target.files]));
+async function openFiles(files) {
+  try { started(await loadFolder(files.filter(f => !f.name.startsWith(".")))); }
+  catch (e) { showLoader(e.message); }
+}
+</script>
+<script>
+"use strict";
+// ------------------------------------------------------------------ text with highlights and ID links
+const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function highlight(text, terms) {
+  if (!terms?.length) return [text];
+  const re = new RegExp(`(${terms.map(escapeRe).join("|")})`, "gi");
+  return text.split(re).map((part, i) => i % 2 ? el("mark", {}, part) : part);
+}
+function richText(text, terms) {  // IDs become links; everything else stays plain text
+  const out = [];
+  let last = 0;
+  for (const m of text.matchAll(ID_RE)) {
+    out.push(...highlight(text.slice(last, m.index), terms));
+    out.push(KB.byId.has(m[0]) ? recLink(m[0]) : m[0]);
+    last = m.index + m[0].length;
+  }
+  out.push(...highlight(text.slice(last), terms));
+  return out;
+}
+const recLink = (id, label) => el("a", { href: `#record/${encodeURIComponent(id)}`, class: "id",
+  title: KB.byId.get(id)?.title || "" }, label || id);
+const statusEl = s => el("span", { class: `st-${s}` }, s);
+const srcChip = id => el("a", { class: "src-chip", href: `#source/${encodeURIComponent(id)}`, title: srcWhere(KB.srcById.get(id)) },
+  el("span", { class: "id" }, id), KB.srcById.get(id)?.title || "(not registered)");
+const srcWhere = s => s?.locator?.path || s?.locator?.url || "";
+function shortWhere(where) {  // the last two parts of a path or URL; the full one goes in the title
+  const parts = where.split(/[\\/]+/).filter(Boolean);
+  return parts.length > 2 ? `…/${parts.slice(-2).join("/")}` : where;
+}
+function fmtSize(n) {
+  if (typeof n !== "number") return "";
+  return n < 1024 ? `${n} bytes` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+}
+function copyButton(label, text) {
+  const b = el("button", { type: "button", onclick: async () => {
+    try { await navigator.clipboard.writeText(text()); b.textContent = "Copied"; }
+    catch (e) { b.textContent = "Copy not allowed here"; }
+    setTimeout(() => { b.textContent = label; }, 1500);
+  } }, label);
+  return b;
+}
+const kindName = k => (k || "").replace(/_/g, " ");
+const kindTag = k => el("span", { class: `ktag k-${k}` }, kindName(k));
+const MARKS = { active: "●", open: "○", completed: "✓", resolved: "✓", cancelled: "✕", superseded: "⤳", historical: "◷",
+  disputed: "!", blocked: "■", paused: "‖", awaiting_owner: "?", provisional: "◐" };
+const FADED = new Set(["superseded", "historical", "cancelled"]);
+const statusMark = r => el("span", { class: `mark m-${r.status}${r.kind === "task" && r.status === "active" ? " pulse" : ""}`,
+  title: r.status, "aria-hidden": "true" }, MARKS[r.status] || "•");
+function linkChip(id, why) {
+  const o = KB.byId.get(id);
+  return el("a", { class: `link-chip${o ? ` k-${o.kind}` : ""}${o && FADED.has(o.status) ? " faded" : ""}`, href: `#record/${encodeURIComponent(id)}`,
+      title: o ? `${o.title} (${o.status})` : id },
+    o ? statusMark(o) : null, el("span", { class: "id" }, id), o ? kindTag(o.kind) : null,
+    el("span", { class: "lc-title" }, o ? o.title : "(not in this KB)"), why ? el("span", { class: "lc-why" }, why) : null);
+}
+
+// ------------------------------------------------------------------ hover previews of record and source links
+// Any link to a record or source, anywhere (lists, text, chips, graph nodes), shows a small card after a short
+// pause. The card is fixed, never takes the mouse, and goes away on leave, scroll, click or navigation.
+const peek = { node: null, timer: 0, link: null };
+function peekCard(href) {
+  const [kind, raw] = href.slice(1).split("/");
+  const id = decodeURIComponent(raw || "");
+  if (kind === "record") {
+    const r = KB.byId.get(id);
+    if (!r) return el("div", {}, el("span", { class: "id" }, id), " is not in this KB.");
+    const text = r.statement || r.step || r.quote || r.resolution?.note || "";
+    const links = (KB.out.get(id)?.size || 0), back = (KB.back.get(id)?.size || 0);
+    return el("div", {},
+      el("div", { class: "p-head" }, statusMark(r), el("span", { class: "id" }, r.id), kindTag(r.kind), statusEl(r.status), newBadge(r)),
+      el("div", { class: "p-title" }, r.title || ""),
+      text ? el("div", { class: "p-text" }, String(text).slice(0, 400)) : null,
+      el("div", { class: "p-meta" }, el("span", {}, `updated ${fmtDate(r.updated_at).slice(0, 10)}`),
+        r._creators.slice(0, 2).map(c => personTag(c)),
+        el("span", {}, `${links} link${links === 1 ? "" : "s"} · ${back} back`),
+        asList(r.sources).length ? el("span", {}, `${asList(r.sources).length} source${asList(r.sources).length === 1 ? "" : "s"}`) : null));
+  }
+  const src = KB.srcById.get(id);
+  if (!src) return el("div", {}, el("span", { class: "id" }, id), " is not registered in this KB.");
+  const status = src.preparation?.status || "not prepared", cited = (KB.srcUse.get(id) || []).length;
+  return el("div", {},
+    el("div", { class: "p-head" }, el("span", { class: "id" }, id), el("span", { class: `badge ${status.replace(/ /g, "-")}` }, status)),
+    el("div", { class: "p-title" }, src.title || id),
+    el("div", { class: "p-text" }, srcWhere(src)),
+    el("div", { class: "p-meta" }, src.by ? personTag(src.by) : null, el("span", {}, cited ? `cited by ${cited}` : "not cited")));
+}
+function hidePeek() {
+  clearTimeout(peek.timer);
+  peek.link = null;
+  if (peek.node) peek.node.hidden = true;
+}
+document.addEventListener("pointerover", e => {
+  if (e.pointerType === "touch") return;
+  const link = e.target.closest?.('a[href^="#record/"], a[href^="#source/"]');
+  if (!link || link === peek.link) return;
+  hidePeek();
+  peek.link = link;
+  peek.timer = setTimeout(() => {
+    if (peek.link !== link || !link.isConnected || !KB.byId) return;
+    if (!peek.node) document.body.append(peek.node = el("div", { class: "tip peek", hidden: true, "aria-hidden": "true" }));
+    peek.node.replaceChildren(peekCard(link.getAttribute("href")));
+    peek.node.hidden = false;
+    // Below the link, or above it when there is no room; kept inside the window.
+    const box = link.getBoundingClientRect(), w = peek.node.offsetWidth, h = peek.node.offsetHeight;
+    peek.node.style.left = `${Math.max(4, Math.min(box.left, innerWidth - w - 4))}px`;
+    peek.node.style.top = `${box.bottom + 6 + h > innerHeight ? Math.max(4, box.top - h - 6) : box.bottom + 6}px`;
+  }, 220);
+});
+document.addEventListener("pointerout", e => { if (peek.link && !peek.link.contains(e.relatedTarget)) hidePeek(); });
+document.addEventListener("click", hidePeek, true);
+addEventListener("scroll", hidePeek, true);
+addEventListener("hashchange", hidePeek);
+
+// ------------------------------------------------------------------ connections graph (record detail)
+// The open record in the middle, its direct links on a ring, and their links one step further on an outer ring.
+// Solid lines: the record links to it; dashed: it links to the record. Nodes are links (preview on hover).
+const SVG_NS = "http://www.w3.org/2000/svg";
+function svgEl(tag, attrs = {}, ...children) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) if (v != null) node.setAttribute(k, v);
+  for (const c of children.flat()) if (c != null) node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  return node;
+}
+const neighbours = id => uniq([...(KB.out.get(id)?.keys() || []), ...(KB.back.get(id)?.keys() || [])]).filter(x => KB.byId.has(x));
+const byKindId = (a, b) => KIND_ORDER.indexOf(KB.byId.get(a).kind) - KIND_ORDER.indexOf(KB.byId.get(b).kind) || a.localeCompare(b, undefined, { numeric: true });
+function connections(id) {
+  const direct = neighbours(id).sort(byKindId);
+  if (!direct.length) return null;
+  let big = false;
+  const holder = el("div", {});
+  const draw = () => holder.replaceChildren(...[connectionGraph(id, direct, big)].flat());
+  const toggle = el("button", { type: "button", onclick: () => { big = !big; toggle.textContent = big ? "Smaller" : "Larger"; draw(); } }, "Larger");
+  draw();
+  return el("div", { class: "field" }, el("div", { class: "name" }, "Connections"),
+    el("div", { class: "graph-tools" },
+      el("span", { class: "key" }, "── links to"), el("span", { class: "key" }, "╌╌ linked from"),
+      el("span", {}, "outer ring: one step further"), toggle),
+    holder);
+}
+// The graph breathes: each node drifts slowly in its own small orbit (the outer ring a little more, the centre
+// not at all) and the lines follow. Stops when the graph leaves the page; never with reduced motion.
+function breathe(svg, pos, ends, center, ring1) {
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const nodes = [...svg.querySelectorAll(".gn")].map(g => g.dataset.n);
+  const wave = new Map(nodes.map(n => [n, { p: Math.random() * 6.3, q: Math.random() * 6.3, w: .45 + Math.random() * .35,
+    amp: n === center ? 0 : ring1.has(n) ? 1.6 : 2.8 }]));
+  const groups = new Map([...svg.querySelectorAll(".gn")].map(g => [g.dataset.n, g]));
+  const off = new Map();
+  const tick = now => {
+    if (!svg.isConnected) return;
+    const t = now / 1000;
+    for (const [n, v] of wave) off.set(n, [v.amp * Math.sin(t * v.w + v.p), v.amp * Math.cos(t * v.w * .8 + v.q)]);
+    for (const [n, g] of groups) { const [dx, dy] = off.get(n); g.setAttribute("transform", `translate(${dx.toFixed(2)} ${dy.toFixed(2)})`); }
+    for (const [l, a, b] of ends) {
+      const [ax, ay] = off.get(a) || [0, 0], [bx, by] = off.get(b) || [0, 0];
+      l.setAttribute("x1", (pos.get(a).x + ax).toFixed(2)); l.setAttribute("y1", (pos.get(a).y + ay).toFixed(2));
+      l.setAttribute("x2", (pos.get(b).x + bx).toFixed(2)); l.setAttribute("y2", (pos.get(b).y + by).toFixed(2));
+    }
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
+function connectionGraph(id, all, big) {
+  const ring1 = all.slice(0, big ? 30 : 18), inner = new Set([id, ...ring1]);
+  const parents = new Map();
+  for (const a of ring1) for (const b of neighbours(a)) if (!inner.has(b)) parents.set(b, [...(parents.get(b) || []), a]);
+  const R1 = big ? 140 : 95, R2 = big ? 240 : 160;
+  const pos = new Map([[id, { x: 0, y: 0, a: 0 }]]);
+  ring1.forEach((n, i) => { const a = -Math.PI / 2 + (2 * Math.PI * i) / ring1.length; pos.set(n, { x: R1 * Math.cos(a), y: R1 * Math.sin(a), a }); });
+  // Outer ring: the best connected first (up to a cap), then spread evenly in the order of their parents' angles.
+  const outerAll = [...parents.keys()].sort((a, b) => parents.get(b).length - parents.get(a).length || a.localeCompare(b));
+  const outer = outerAll.slice(0, big ? 60 : 28)
+    .map(n => ({ n, want: Math.min(...parents.get(n).map(p => pos.get(p).a)) })).sort((a, b) => a.want - b.want);
+  outer.forEach(({ n }, i) => { const a = -Math.PI / 2 + (2 * Math.PI * (i + 0.5)) / outer.length; pos.set(n, { x: R2 * Math.cos(a), y: R2 * Math.sin(a), a }); });
+  const ends = [];  // [line, from, to]: the breathing loop moves line ends with their nodes
+  const line = (a, b, cls) => {
+    const l = svgEl("line", { class: `ge ${cls}`, x1: pos.get(a).x, y1: pos.get(a).y, x2: pos.get(b).x, y2: pos.get(b).y });
+    ends.push([l, a, b]);
+    return l;
+  };
+  const edges = [];
+  for (const { n } of outer) for (const p of parents.get(n)) edges.push(line(p, n, ""));
+  for (let i = 0; i < ring1.length; i++) for (let j = i + 1; j < ring1.length; j++)
+    if (KB.out.get(ring1[i])?.has(ring1[j]) || KB.out.get(ring1[j])?.has(ring1[i])) edges.push(line(ring1[i], ring1[j], ""));
+  for (const n of ring1) edges.push(line(id, n, KB.out.get(id)?.has(n) ? "direct" : "direct back"));
+  // Signal dashes along the direct links: outward for "links to", inward for "linked from".
+  for (const n of ring1) {
+    const f = KB.out.get(id)?.has(n) ? line(id, n, "flow") : line(n, id, "flow");
+    f.style.setProperty("--fd", `${(-Math.random() * 2.8).toFixed(2)}s`);  // each link pulses at its own moment
+    edges.push(f);
+  }
+  let nodeCount = 0;
+  const node = (n, r, label) => {
+    const rec = KB.byId.get(n), { x, y, a } = pos.get(n), out = n === id ? 0 : 1;
+    const tx = n === id ? 0 : x + Math.cos(a) * (r + 4), ty = n === id ? r + 13 : y + Math.sin(a) * (r + 4) + 3.5;
+    const anchor = n === id ? "middle" : Math.abs(Math.cos(a)) < 0.3 ? "middle" : Math.cos(a) > 0 ? "start" : "end";
+    return svgEl("a", { href: `#record/${encodeURIComponent(n)}`, class: `gn k-${rec.kind}${n === id ? " center" : ""}${FADED.has(rec.status) ? " faded" : ""}`,
+        "data-n": n, style: `--i: ${nodeCount++}` },
+      n === id ? svgEl("circle", { class: "halo", cx: x, cy: y, r }) : null,
+      svgEl("circle", { cx: x, cy: y, r }),
+      label ? svgEl("text", { x: tx, y: out && Math.abs(Math.cos(a)) < 0.3 ? (Math.sin(a) > 0 ? y + r + 11 : y - r - 4) : ty, "text-anchor": anchor }, n) : null);
+  };
+  const W = 2 * (R2 + 70), H = 2 * (R2 + 22);  // tight around the rings, so labels draw near their real size
+  const svg = svgEl("svg", { class: `graph${big ? " big" : ""}`, viewBox: `${-W / 2} ${-H / 2} ${W} ${H}`, role: "img",
+      "aria-label": `${id} and ${ring1.length} directly linked records` },
+    edges, outer.map(({ n }) => node(n, 4.5, big)), ring1.map(n => node(n, 7, true)), node(id, 11, true));
+  breathe(svg, pos, ends, id, new Set(ring1));
+  const hidden = all.length - ring1.length + outerAll.length - outer.length;
+  return hidden ? [svg, el("div", { class: "muted small" }, `${hidden} more linked record${hidden === 1 ? "" : "s"} not drawn${big ? "" : "; Larger shows more"}.`)] : svg;
+}
+
+// ------------------------------------------------------------------ routing (state lives in the URL hash)
+let current = { view: "", params: new URLSearchParams() };
+function hashFor(view, params) {
+  const p = new URLSearchParams([...params].filter(([, v]) => v !== ""));
+  const q = p.toString();
+  return `#${view}${q ? "?" + q : ""}`;
+}
+function go(view, params) { location.hash = hashFor(view, params); }
+function route() {
+  if (!KB.records.length && !KB.core.schema) return;
+  const raw = location.hash.slice(1) || "overview";
+  const cut = raw.indexOf("?");
+  let view = decodeURIComponent(cut < 0 ? raw : raw.slice(0, cut));
+  let params = new URLSearchParams(cut < 0 ? "" : raw.slice(cut + 1));
+  if (view.startsWith("record/")) {
+    const id = view.slice(7), keep = new URLSearchParams(current.params);
+    keep.set("open", id);
+    view = "records";
+    // From the records page, a link keeps the search and filters when the target is in that list.
+    if (current.view === "records" && ![...params].length && KB.byId.has(id) && matches(KB.byId.get(id), keep, parseQuery(keep.get("q")))) {
+      params = keep;
+      history.replaceState(null, "", hashFor("records", keep));
+    } else params.set("open", id);
+  }
+  if (view.startsWith("source/")) { params.set("open", view.slice(7)); view = "sources"; }
+  current = { view, params };
+  for (const a of document.querySelectorAll("#tabs a")) a.classList.toggle("on", a.dataset.view === view);
+  // A search box saves its text by redrawing the page; keep typing in the new box where the cursor was.
+  const typed = document.activeElement?.matches("#subbar input[type=search]") ? document.activeElement : null;
+  const caret = typed ? [typed.selectionStart, typed.selectionEnd] : null;
+  const target = $("#view");
+  target.replaceChildren();
+  $("#subbar").replaceChildren();
+  $("#tmbtn").setAttribute("aria-pressed", "false");
+  tmToggle = null;
+  (VIEWS[view] || VIEWS.overview)(target, params);
+  const box = caret && $("#subbar input[type=search]");
+  if (box) { box.focus(); box.setSelectionRange(...caret.map(n => Math.min(n ?? box.value.length, box.value.length))); }
+  if (!params.get("open")) window.scrollTo(0, 0);
+}
+window.addEventListener("hashchange", route);
+
+// ------------------------------------------------------------------ overview
+const ORIGIN_HELP = {
+  owner_message: "the KB owner said or decided it",
+  peer_message: "another person or agent reported it",
+  observation: "the writer checked or saw it directly",
+  source: "taken from a registered source",
+  inference: "reasoned from other records",
+  import: "carried over from an older KB",
+  "(none)": "no origin recorded",
+};
+const STATUS_COLOR = { active: "var(--ok)", open: "var(--accent)", provisional: "var(--warn)", paused: "var(--warn)",
+  awaiting_owner: "var(--warn)", disputed: "var(--bad)", blocked: "var(--bad)", cancelled: "var(--bad)",
+  completed: "color-mix(in srgb, var(--ok) 45%, var(--muted))", resolved: "color-mix(in srgb, var(--ok) 45%, var(--muted))",
+  superseded: "var(--muted)", historical: "var(--muted)" };
+const more = (label, view, params) => el("a", { class: "more-link", href: hashFor(view, new URLSearchParams(params)) }, label);
+const recordsHref = params => hashFor("records", new URLSearchParams(params));
+function tally(values) {
+  const m = new Map();
+  for (const v of values) m.set(v, (m.get(v) || 0) + 1);
+  return m;
+}
+// A section: a small heading with a count and an optional "all →" link, then the content. No box.
+const section = (title, count, link, ...content) => el("section", { class: "ov-sec" },
+  el("h2", {}, title, count != null ? el("span", { class: "n" }, count) : null, link), ...content);
+// The data the overview draws: the live KB, or the KB rebuilt as it was at an earlier revision (time machine).
+const liveData = () => ({ records: KB.records, byId: KB.byId, core: KB.core, sources: KB.sources, revision: KB.revision,
+  writes: KB.writesFor === KB.journal && KB.journal ? KB.writes : null, live: true });
+// One record on one line: status mark, ID in its kind colour, title, and why it is listed.
+function miniRow(id, why, D = liveData()) {
+  const r = D.byId.get(id);
+  return el("a", { class: `mini-row${r ? ` k-${r.kind}` : ""}${r && FADED.has(r.status) ? " faded" : ""}`, href: `#record/${encodeURIComponent(id)}`,
+      title: r ? `${kindName(r.kind)} · ${r.status}` : "not in this KB" },
+    r ? statusMark(r) : el("span", { class: "mark" }, "?"), el("span", { class: "id" }, id),
+    el("span", { class: "mr-title" }, r ? r.title : "(not in this KB)"), why ? el("span", { class: "mr-why" }, why) : null);
+}
+// Counts as thin coloured lines; each row opens the filtered records.
+function barList(title, counts, param, { colorOf, labelOf, help } = {}) {
+  const rows = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  const peak = Math.max(1, ...rows.map(([, n]) => n));
+  return section(title, null, null, rows.map(([k, n]) => el("a", { class: "bar-row", href: recordsHref({ [param]: k }) },
+    el("div", { class: "bl" }, labelOf ? labelOf(k) : el("span", {}, kindName(k)), el("span", { class: "n" }, n)),
+    help?.[k] ? el("div", { class: "help" }, help[k]) : null,
+    el("div", { class: "line", style: `width:${(n / peak) * 100}%; --c:${colorOf ? colorOf(k) : "var(--accent)"}` }))));
+}
+function topicCards(D) {
+  // Every topic in use. Described ones (core routes) first in core order, then the rest by size.
+  const routes = Object.entries(D.core.routes || {});
+  const counts = tally(D.records.flatMap(r => asList(r.topics)));
+  const about = new Map(routes.map(([topic, r]) => [topic, r?.about || ""]));
+  const topics = [...routes.map(([t]) => t).filter(t => counts.has(t) || about.get(t)),
+    ...[...counts.keys()].filter(t => !about.has(t)).sort((a, b) => counts.get(b) - counts.get(a) || a.localeCompare(b))];
+  const grid = el("div", { class: "topic-grid collapsed" }, topics.map(t =>
+    el("a", { class: "topic-card", href: recordsHref({ topic: t }) },
+      el("div", { class: "topic-title" }, kindName(t), el("span", { class: "n" }, counts.get(t) || 0)),
+      el("div", { class: "topic-about" }, about.get(t) || ""))));
+  const toggle = el("button", { class: "topic-toggle", hidden: true, onclick: () => {
+    const open = grid.classList.toggle("collapsed");
+    toggle.textContent = open ? `See all ${topics.length} topics` : "See fewer";
+  } }, `See all ${topics.length} topics`);
+  // Show the button only when the three collapsed rows hide something.
+  requestAnimationFrame(() => { toggle.hidden = grid.scrollHeight <= grid.clientHeight + 1; });
+  return section("Topics", topics.length, null, topics.length ? [grid, toggle] : el("p", { class: "muted" }, "No topics yet."));
+}
+const DONE = new Set(["completed", "cancelled"]);
+const isOpenTask = t => t.kind === "task" && !DONE.has(t.status) && !FADED.has(t.status);
+function taskList(D, limit) {
+  const current = D.core.current_task;
+  const tasks = D.records.filter(r => r.kind === "task").sort(SORTS.updated);
+  if (!tasks.length) return el("p", { class: "muted" }, "No task records.");
+  const mark = t => t.status === "completed" ? "✓" : t.status === "cancelled" ? "✕" : t.id === current ? "●" : "○";
+  const row = t => el("li", { class: [t.id === current && "current", t.status === "active" && "active",
+      DONE.has(t.status) && `done ${t.status}`].filter(Boolean).join(" "),
+      title: t.status },
+    el("span", { class: "mark", "aria-hidden": "true" }, mark(t)), recLink(t.id), " ",
+    el("span", { class: "task-title" }, t.title), " ", el("span", { class: "muted small" }, t.status === "active" ? "" : kindName(t.status)),
+    t.id === current && t.next ? el("div", { class: "small muted" }, "Next: ", t.next) : null);
+  const open = tasks.filter(t => !DONE.has(t.status) && t.id !== current);
+  const done = tasks.filter(t => DONE.has(t.status) && t.id !== current);
+  const beating = (t, i) => {  // an open task row with the calm beat: centred line-art mark, staggered
+    const li = row(t);
+    li.classList.add("beat");
+    li.style.setProperty("--i", i);
+    li.style.setProperty("--sc", ["active", "open"].includes(t.status) ? "var(--accent)" : STATUS_COLOR[t.status] || "var(--accent)");
+    li.querySelector(".mark").replaceChildren(markArt(ATTENTION.includes(t.status) ? t.status : "open"));
+    return li;
+  };
+  const group = (title, list, all, beat) => list.length ? [
+    el("h3", { class: "group" }, beat ? el("span", { class: "attn-dot blue", "aria-hidden": "true" }) : null, title, " ",
+      more(`${all.length} →`, "records", [["kind", "task"], ...uniq(all.map(t => t.status)).map(s => ["status", s])])),
+    el("ul", { class: "tasks" }, list.map(beat ? beating : row))] : [];
+  return el("div", {},
+    D.byId.has(current) ? el("ul", { class: "tasks" }, row(D.byId.get(current))) : null,
+    group("Open", open.slice(0, limit), tasks.filter(t => !DONE.has(t.status)), true),
+    group("Recently done", done.slice(0, limit), tasks.filter(t => DONE.has(t.status))));
+}
+// What a person usually has to act on: disputed, blocked, waiting for the owner, paused, and open questions.
+const ATTENTION = ["disputed", "blocked", "awaiting_owner", "paused"];
+const needsAttention = D => D.records.filter(r => ATTENTION.includes(r.status) ||
+  (r.kind === "open_question" && !["resolved", "superseded", "historical", "cancelled"].includes(r.status)))
+  .sort((a, b) => (ATTENTION.indexOf(a.status) + 1 || 9) - (ATTENTION.indexOf(b.status) + 1 || 9) || SORTS.updated(a, b));
+
+// What changed since this browser last marked the KB as seen: from the records' revisions, no journal needed.
+function sinceVisit() {
+  if (KB.seen == null) return null;
+  const seen = KB.seen, touched = KB.records.filter(r => (r.updated_rev ?? 0) > seen).sort(SORTS.revision);
+  const fresh = touched.filter(r => (r.created_rev ?? 0) > seen), changed = touched.filter(r => (r.created_rev ?? 0) <= seen);
+  const done = changed.filter(r => r.kind === "task" && DONE.has(r.status));
+  const list = (title, rows) => rows.length ? el("div", {}, el("h3", { class: "group" }, title, el("span", { class: "muted" }, ` ${rows.length}`)),
+    rows.slice(0, 6).map(r => miniRow(r.id, kindName(r.status))),
+    rows.length > 6 ? more(`all ${rows.length} →`, "records", { since: seen, sort: "revision" }) : null) : null;
+  const revs = KB.revision - seen;
+  return el("section", { class: "since" },
+    el("div", { class: "s-head" }, el("b", {}, "Since your last visit"),
+      el("span", { class: "muted small" }, `revision ${seen} → ${KB.revision} · ${revs} write${revs === 1 ? "" : "s"} · ${fresh.length} new · ${changed.length} changed` +
+        (done.length ? ` · finished: ${done.map(t => t.id).join(", ")}` : "")),
+      more("in the journal →", "journal", {}),
+      el("button", { type: "button", title: "Clear the new / changed marks until the next change", onclick: () => { markSeen(); route(); } }, "Mark all as seen")),
+    touched.length ? el("div", { class: "s-cols" }, list("New", fresh), list("Changed", changed))
+      : el("p", { class: "muted small" }, "No record changed; the writes touched settings or sources."));
+}
+
+// ------------------------------------------------------------------ time machine: the KB as it was at revision R
+// The journal keeps, for every field a write changed, the value it had before. So the value at R is the old value
+// kept by the first write after R that changed it; a field first set after R (no old value kept) was empty at R.
+// Records created after R are left out; sources registered or prepared after R are left out or unprepared.
+function snapshotAt(R) {
+  const changes = new Map();  // id -> Map(field -> {value} | {unset: true}): the first change after R
+  const put = (id, field, change) => {
+    const m = changes.get(id) || new Map();
+    if (!m.has(field)) m.set(field, change);
+    changes.set(id, m);
+  };
+  for (const w of KB.writes.filter(w => w.rev > R).sort((a, b) => a.rev - b.rev)) {
+    for (const e of KB.byRev.get(w.rev) || []) if (e.type === "history") put(e.id, e.field, { value: e.value });
+    for (const o of asList(w.ops)) if (o?.field && ["set", "add", "core"].includes(o.op))
+      put(o.id || "core", String(o.field).split(".")[0], { unset: true });  // only if this write kept no old value
+  }
+  const lastTouch = new Map();  // id -> the latest write at or before R that touched it (writes are newest first)
+  for (const w of KB.writes) if (w.rev <= R) for (const id of w._ids) if (!lastTouch.has(id)) lastTouch.set(id, w);
+  const apply = (obj, m) => { for (const [f, ch] of m || []) { if (ch.unset) delete obj[f]; else obj[f] = ch.value; } return obj; };
+  const records = KB.records.filter(r => (r.created_rev ?? 0) <= R).map(r => {
+    if (!changes.has(r.id) && (r.updated_rev ?? 0) <= R) return r;
+    const copy = apply({ ...r }, changes.get(r.id)), w = lastTouch.get(r.id);
+    if (w) Object.assign(copy, { updated_rev: w.rev, updated_at: w.at, _day: (w.at || "").slice(0, 10) });
+    return copy;
+  });
+  const before = KB.writes.find(w => w.rev <= R);
+  const core = apply({ ...KB.core }, changes.get("core"));
+  Object.assign(core, { revision: R, last_write: before ? { rev: before.rev, at: before.at, by: before.by, note: before.note } : undefined });
+  const preparedAt = new Map();
+  for (const w of KB.writes) for (const o of asList(w.ops)) if (o?.op === "prepare" && o.id) preparedAt.set(o.id, Math.min(preparedAt.get(o.id) ?? Infinity, w.rev));
+  const sources = KB.sources.filter(s => (s.registered_rev ?? 0) <= R)
+    .map(s => s.preparation && (preparedAt.get(s.source_id) ?? 0) > R ? (({ preparation, ...rest }) => rest)(s) : s);
+  return { records, byId: new Map(records.map(r => [r.id, r])), core, sources, revision: R,
+    writes: KB.writes.filter(w => w.rev <= R), live: false };
+}
+
+// Status marks as line art centred in a 24×24 box: a font's "!" or "?" sits off-centre, these do not.
+const MARK_ART = {
+  disputed: [["path", { d: "M12 5v9" }], ["circle", { cx: 12, cy: 18.5, r: 1.3, fill: "currentColor", stroke: "none" }]],
+  blocked: [["rect", { x: 6.5, y: 6.5, width: 11, height: 11, rx: 1.5, fill: "currentColor", stroke: "none" }]],
+  awaiting_owner: [["path", { d: "M9 8.8a3.2 3.2 0 1 1 4.6 2.9c-1 .5-1.6 1.3-1.6 2.5" }], ["circle", { cx: 12, cy: 18.5, r: 1.3, fill: "currentColor", stroke: "none" }]],
+  paused: [["path", { d: "M9 6.5v11M15 6.5v11" }]],
+  open: [["circle", { cx: 12, cy: 12, r: 5.5 }]],
+};
+const markArt = status => svgEl("svg", { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 2.4,
+  "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" },
+  (MARK_ART[status] || MARK_ART.open).map(([tag, attrs]) => svgEl(tag, attrs)));
+function attentionSection(D, attention, href) {
+  const sec = section(attention.length ? [el("span", { class: "attn-dot", "aria-hidden": "true" }), "Needs attention"] : "Needs attention",
+    attention.length, attention.length > 8 ? el("a", { class: "more-link", href }, "all →") : null,
+    attention.length ? attention.slice(0, 8).map((r, i) => {
+      const row = miniRow(r.id, r.kind === "open_question" && !ATTENTION.includes(r.status) ? "open question" : kindName(r.status), D);
+      row.style.setProperty("--i", i);  // staggers the slide-in and the rings
+      row.style.setProperty("--sc", STATUS_COLOR[r.status] || "var(--accent)");  // the row's tint pulse
+      row.querySelector(".mark")?.replaceChildren(markArt(r.status));
+      return row;
+    }) : el("p", { class: "muted small" }, "Nothing disputed, blocked or waiting."));
+  sec.classList.add("attn");
+  return sec;
+}
+function overviewBody(D) {
+  const c = D.core;
+  const tasks = D.records.filter(r => r.kind === "task");
+  const attention = needsAttention(D);
+  const pinned = asList(c.pinned);
+  const prepared = D.sources.filter(s => s.preparation?.status === "prepared").length;
+  const stat = (num, label, href, cls) => el("a", { class: `stat${cls ? " " + cls : ""}`, href },
+    el("div", { class: "num" }, num), el("div", { class: "lbl" }, label));
+  const attentionHref = recordsHref([...ATTENTION.map(s => ["status", s])]);
+  const recent = section("Recent activity", null, more("all writes →", "journal", {}),
+    D.writes ? [activityStrip(D.writes, new URLSearchParams(), { compact: true }), ...D.writes.slice(0, 5).map(w =>
+      el("a", { class: "w", href: hashFor("journal", new URLSearchParams({ open: w.rev })) },
+        personTag(w.by), el("span", { class: "note" }, w.note || `rev ${w.rev}`), el("span", { class: "ago" }, `rev ${w.rev} · ${fmtAgo(w.at)}`)))].filter(Boolean)
+      : el("p", { class: "muted small" }, "Loading…"));
+  recent.classList.add("recent");
+  return [
+    el("div", { class: "ov-hero" },
+      el("p", { class: "purpose" }, c.purpose || el("span", { class: "muted" }, "No purpose set yet.")),
+      el("div", { class: "meta" },
+        D.live ? null : el("span", { class: "badge changed", title: "The time machine shows an earlier state; links open today's records" }, `as of revision ${D.revision}`),
+        c.owner ? personTag(c.owner) : el("span", {}, "owner not set"),
+        c.last_write ? el("span", {}, `last write ${D.live ? fmtAgo(c.last_write.at) : fmtDate(c.last_write.at)} by `, c.last_write.by || "?",
+          c.last_write.note ? ` – ${c.last_write.note}` : "") : null,
+        el("span", {}, `schema ${c.schema || "?"}`)),
+      el("div", { class: "stats" },
+        stat(D.records.length, "records", "#records"),
+        stat(tasks.filter(isOpenTask).length, tasks.some(isOpenTask) ? [el("span", { class: "attn-dot blue", "aria-hidden": "true" }), "open tasks"] : "open tasks",
+          recordsHref([["kind", "task"], ...uniq(tasks.filter(isOpenTask).map(t => t.status)).map(s => ["status", s])]), tasks.some(isOpenTask) ? "open" : ""),
+        stat(attention.length, attention.length ? [el("span", { class: "attn-dot", "aria-hidden": "true" }), "need attention"] : "need attention",
+          attentionHref, attention.length ? "warn" : ""),
+        stat(`${prepared}/${D.sources.length}`, "sources prepared", "#sources"),
+        stat(D.revision, D.live && c.last_write ? `revisions · ${fmtAgo(c.last_write.at)}` : "revisions", "#journal"))),
+    ...(D.live ? [sinceVisit()].filter(Boolean) : []),  // only after an earlier visit with changes since
+    el("div", { class: "ov-two" },
+      section("Tasks", tasks.length, more("all →", "records", { kind: "task" }), taskList(D, 5)),
+      el("div", {},
+        section("Pinned", pinned.length, null, pinned.length ? pinned.map(id => miniRow(id, "", D)) : el("p", { class: "muted small" }, "Nothing pinned.")),
+        attentionSection(D, attention, attentionHref))),
+    recent,
+    topicCards(D),
+    el("div", { class: "ov-four" },
+      barList("Kinds", tally(D.records.map(r => r.kind)), "kind", { colorOf: k => `var(--k-${k}, var(--accent))` }),
+      barList("Status", tally(D.records.map(r => r.status)), "status", { colorOf: s => STATUS_COLOR[s] || "var(--accent)" }),
+      barList("Creators", tally(D.records.flatMap(r => r._creators)), "creator", { colorOf: personColor, labelOf: k => personTag(k) }),
+      barList("Origin", tally(D.records.map(r => r.origin?.type || "(none)")), "origin", { help: ORIGIN_HELP, colorOf: () => "var(--muted)" }))];
+}
+
+const VIEWS = {};
+let tmTimer = 0, tmToggle = null;
+// The overview comes in section by section, then the rows, cards and bars inside each section.
+const appearOverview = body => appear([...body.querySelectorAll(
+  ".ov-hero .purpose, .ov-hero .stat, .since, .ov-sec h2, .mini-row, ul.tasks li, .recent .w, .topic-card, .bar-row")]
+  .filter(n => !n.closest(".attn") && !n.classList.contains("beat")), "overview", "live");  // those rows have their own entrance  // tmToggle: set while the overview is shown
+VIEWS.overview = (target, params) => {
+  clearInterval(tmTimer);
+  tmTimer = 0;
+  const want = params.get("at") ? Number(params.get("at")) : null;
+  const open = want != null || params.has("tm");
+  const body = el("div", {});
+  // Time machine panel below the header (opened from the header icon): slide or play through revisions;
+  // the overview below redraws for each one.
+  const slider = el("input", { type: "range", min: 1, max: KB.revision, step: 1, value: want ?? KB.revision, disabled: true,
+    "aria-label": "Revision to show" });
+  const play = el("button", { type: "button", disabled: true, title: "Play the KB's history" }, "▶");
+  const info = el("span", { class: "tm-info" }, "Loading the journal…");
+  const now = el("button", { type: "button", class: "tm-now", hidden: true }, "Back to now");
+  const close = el("button", { type: "button", class: "close", title: "Close the time machine (back to now)" }, "×");
+  const panel = el("section", { class: "tm-panel", hidden: !open, "aria-label": "Time machine" },
+    el("div", { class: "tm" }, el("span", { class: "tm-label" }, "Time machine"), play, slider, info, now, close));
+  target.append(panel, body);
+  $("#tmbtn").setAttribute("aria-pressed", String(open));
+  const stop = () => { clearInterval(tmTimer); tmTimer = 0; play.textContent = "▶"; play.title = "Play the KB's history"; };
+  const show = R => {
+    const at = R == null || R >= KB.revision ? null : R;
+    current.params = new URLSearchParams(at ? { at } : panel.hidden ? {} : { tm: 1 });
+    history.replaceState(null, "", hashFor("overview", current.params));  // keep the moment in the URL, no new history entry
+    slider.value = at ?? KB.revision;
+    const lo = Number(slider.min), hi = Number(slider.max);
+    slider.style.setProperty("--p", `${hi > lo ? ((Number(slider.value) - lo) / (hi - lo)) * 100 : 100}%`);  // the filled part
+    now.hidden = at == null;
+    const w = KB.writes?.find(x => x.rev <= (at ?? KB.revision));
+    info.replaceChildren(el("b", {}, at == null ? "now" : `revision ${at}`), ` of ${KB.revision}`,
+      ...(w ? [" · ", fmtDate(w.at), " · ", personTag(w.by), w.note ? ` ${w.note}` : ""] : []));
+    body.classList.toggle("past", at != null);
+    appearQuiet = at != null || !!tmTimer;
+    body.replaceChildren(...overviewBody(at == null ? liveData() : snapshotAt(at)));
+    appearQuiet = false;
+    if (at == null && !tmTimer) appearOverview(body);
+  };
+  slider.addEventListener("input", () => { stop(); show(Number(slider.value)); });
+  now.addEventListener("click", () => { stop(); show(null); });
+  close.addEventListener("click", () => tmClose());
+  tmToggle = () => panel.hidden ? tmOpen() : tmClose();
+  const tmOpen = () => { panel.hidden = false; $("#tmbtn").setAttribute("aria-pressed", "true"); if (!slider.disabled) show(null); slider.focus(); };
+  const tmClose = () => { stop(); panel.hidden = true; $("#tmbtn").setAttribute("aria-pressed", "false"); if (!slider.disabled) show(null); };
+  play.addEventListener("click", () => {
+    if (tmTimer) return stop();
+    let R = Number(slider.value);
+    if (R >= KB.revision) R = Number(slider.min);
+    const step = Math.max(1, Math.round((KB.revision - Number(slider.min)) / 80));  // about 80 frames, whatever the size
+    play.textContent = "❚❚";
+    play.title = "Pause";
+    show(R);
+    tmTimer = setInterval(() => {
+      if (!body.isConnected) return stop();
+      R = Math.min(KB.revision, R + step);
+      show(R);
+      if (R >= KB.revision) stop();
+    }, 220);
+  });
+  if (want == null) { body.replaceChildren(...overviewBody(liveData())); appearOverview(body); }
+  else body.append(el("p", { class: "muted" }, "Loading the journal for the time machine…"));
+  loadJournal().then(() => {
+    if (!body.isConnected) return;
+    journalIndex();
+    slider.min = Math.min(...KB.writes.map(w => w.rev), KB.revision);
+    slider.disabled = play.disabled = false;
+    show(want);  // also fills recent activity
+  }).catch(e => { info.textContent = `Time machine unavailable: ${e.message}`; if (want != null) body.replaceChildren(...overviewBody(liveData())); });
+};
+
+// ------------------------------------------------------------------ records: query, facets, list
+const FACETS = [
+  { key: "kind", label: "Kind", values: r => [r.kind], order: v => KIND_ORDER.indexOf(v) },
+  { key: "status", label: "Status", values: r => [r.status] },
+  { key: "creator", label: "Creator", values: r => r._creators.length ? r._creators : ["(unknown)"] },
+  { key: "origin", label: "Origin type", values: r => [r.origin?.type || "(none)"] },
+  { key: "topic", label: "Topic", values: r => asList(r.topics), search: true },
+  { key: "has", label: "Has", values: r => [asList(r.sources).length && "sources", KB.back.has(r.id) && "backlinks",
+    r.resolution && "resolution", r.superseded_by && "successor"].filter(Boolean) },
+];
+function parseQuery(q) {
+  const terms = [], ids = [];
+  for (const m of (q || "").matchAll(/"([^"]+)"|(\S+)/g)) {
+    if (m[1]) { terms.push(m[1].toLowerCase()); continue; }
+    for (const part of m[2].split(",").filter(Boolean)) {
+      if (/^[A-Za-z]+-[\d*?]+$/.test(part) || /^[A-Za-z]+-\*$/.test(part))
+        ids.push(new RegExp("^" + escapeRe(part.toUpperCase()).replace(/\\\*/g, ".*").replace(/\\\?/g, ".") + "$"));
+      else if (m[2].includes(",")) terms.push(part.toLowerCase());
+      else { terms.push(m[2].toLowerCase()); break; }
+    }
+  }
+  return { terms, ids };
+}
+function matches(r, params, query, skip) {
+  if (query.ids.length && !query.ids.some(re => re.test(r.id))) return false;
+  if (query.terms.some(t => !r._text.includes(t))) return false;
+  for (const f of FACETS) {
+    if (f.key === skip) continue;
+    const want = params.getAll(f.key);
+    if (want.length && !f.values(r).some(v => want.includes(v))) return false;
+  }
+  if (params.get("since") && !((r.updated_rev ?? 0) > Number(params.get("since")))) return false;
+  const src = params.getAll("source");
+  if (src.length && !asList(r.sources).some(s => src.includes(s))) return false;
+  const from = params.get("from"), to = params.get("to");
+  if (from && r._day < from) return false;
+  if (to && r._day > to) return false;
+  return true;
+}
+function score(r, terms) {
+  const title = (r.title || "").toLowerCase(), statement = (r.statement || "").toLowerCase();
+  return terms.reduce((s, t) => s + (title.includes(t) ? 8 : 0) + (statement.includes(t) ? 3 : 0) +
+    (asList(r.topics).some(x => x.includes(t)) ? 4 : 0) + 1, 0);
+}
+const SORTS = {
+  updated: (a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""),
+  created: (a, b) => (b.created_at || "").localeCompare(a.created_at || ""),
+  id: (a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }),
+  revision: (a, b) => (b.updated_rev || 0) - (a.updated_rev || 0),
+};
+function setParam(key, values) {
+  const p = new URLSearchParams(current.params);
+  p.delete(key); p.delete("open");
+  for (const v of asList(values)) if (v !== "" && v != null) p.append(key, v);
+  go("records", p);
+}
+
+VIEWS.records = (target, params) => {
+  const query = parseQuery(params.get("q"));
+  const hits = KB.records.filter(r => matches(r, params, query));
+  const sort = params.get("sort") || (query.terms.length ? "relevance" : "updated");
+  hits.sort(sort === "relevance" ? (a, b) => score(b, query.terms) - score(a, query.terms) || SORTS.updated(a, b)
+    : SORTS[sort] || SORTS.updated);
+  const open = params.get("open");
+  const layout = el("div", { id: "records", class: open ? "with-detail" : "" });
+
+  // Search bar, filter bar and results.
+  const search = el("input", { type: "search", value: params.get("q") || "", autofocus: !open,
+    placeholder: 'Search words, "a phrase", IDs (DEC-0001, TASK-01*)…' });
+  let timer;
+  search.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => setParam("q", search.value), 250); });
+  search.addEventListener("keydown", e => { if (e.key === "Enter") { clearTimeout(timer); setParam("q", search.value); } });
+  const toolbar = el("div", { class: "toolbar" }, search,
+    el("select", { onchange: e => setParam("sort", e.target.value) },
+      [["relevance", "Best match"], ["updated", "Recently updated"], ["created", "Recently created"], ["revision", "Latest revision"], ["id", "ID"]]
+        .map(([v, label]) => el("option", { value: v, selected: v === sort }, label))));
+  const chips = filterChips(params);
+  const bar = el("div", { class: "filterbar", role: "button", tabindex: "0", title: "Change filters (f)",
+      onclick: () => openFilters(params),
+      onkeydown: e => { if (e.target === bar && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openFilters(params); } } },
+    el("span", { class: "fb-label" }, "Filters"),
+    chips.length ? chips : el("span", { class: "muted small" }, "none · click to filter by kind, status, creator, topic, date…"),
+    chips.length > 1 ? el("button", { type: "button", class: "link", onclick: e => { e.stopPropagation(); clearFilters(params); } }, "Clear all") : null,
+    el("span", { class: "count muted small" }, `${hits.length} of ${KB.records.length} records`));
+  const list = el("div", {});
+  const page = 200;
+  const drawMore = (shown, count) => {
+    list.querySelector(".more")?.remove();
+    const added = hits.slice(shown, shown + count).map(r => resultRow(r, query.terms, r.id === open));
+    list.append(...added);
+    if (shown) appear(added);  // "Show more": the new rows come in
+    if (hits.length > shown + count)
+      list.append(el("button", { class: "more", onclick: () => drawMore(shown + count, page) }, `Show more (${hits.length - shown - count} left)`));
+  };
+  drawMore(0, Math.max(page, hits.findIndex(r => r.id === open) + 21));  // the open record is always drawn
+  $("#subbar").append(toolbar, bar);
+  layout.append(el("section", {}, list));
+  if (open) layout.append(el("section", { id: "detail" }, recordDetail(open, query.terms)));
+  target.append(layout);
+  appear([...list.querySelectorAll(".result")], "list", listKey("records", params));
+  if (open) appear([...layout.querySelector("#detail .detail").children], "detail", `record:${open}`);
+  const row = list.querySelector(".result.on");
+  const clicked = rowClicked;
+  rowClicked = false;
+  if (row && matchMedia("(min-width: 901px)").matches) revealRow(row, clicked);
+  else window.scrollTo(0, 0);
+};
+
+// A record opened by a link scrolls to about 20% below the header, so a few records show above it.
+// A row clicked in the list stays where it is (it is on screen already).
+let rowClicked = false;
+function revealRow(row, clicked) {
+  const top = $("header").offsetHeight, box = row.getBoundingClientRect();
+  if (clicked && box.top >= top && box.bottom <= innerHeight) return;
+  window.scrollTo({ top: Math.max(0, scrollY + box.top - top - 0.2 * (innerHeight - top)) });
+}
+
+// ------------------------------------------------------------------ filters: bar chips and the filter modal
+const FILTER_KEYS = [...FACETS.map(f => f.key), "source", "since", "from", "to"];
+function withoutKeys(params, keys) {
+  const p = new URLSearchParams(params);
+  p.delete("open");
+  for (const k of keys) p.delete(k);
+  return p;
+}
+const clearFilters = params => go("records", withoutKeys(params, FILTER_KEYS));
+function filterChips(params) {
+  const chip = (label, text, keys) => el("span", { class: "fchip", title: `${label}: ${text}` },
+    el("b", {}, label), el("span", { class: "vals" }, text),
+    el("button", { type: "button", class: "x", "aria-label": `Remove the ${label.toLowerCase()} filter`,
+      onclick: e => { e.stopPropagation(); go("records", withoutKeys(params, keys)); } }, "×"));
+  const out = FACETS.filter(f => params.has(f.key)).map(f => chip(f.label, params.getAll(f.key).map(kindName).join(", "), [f.key]));
+  if (params.get("since")) out.push(chip("Changed since", `revision ${params.get("since")}`, ["since"]));
+  if (params.has("source")) out.push(chip("Cites", params.getAll("source")
+    .map(id => KB.srcById.get(id)?.title ? `${id} ${KB.srcById.get(id).title}` : id).join(", "), ["source"]));
+  if (params.get("from") || params.get("to"))
+    out.push(chip("Updated", `${params.get("from") || "…"} – ${params.get("to") || "…"}`, ["from", "to"]));
+  return out;
+}
+
+// Changes stay in a draft until "Show N records"; Esc, Cancel or a click outside throws the draft away.
+// Every value is listed (stable positions); counts follow the draft and the search, 0 is dimmed.
+function openFilters(params) {
+  if (document.querySelector("dialog.filters")) return;
+  const draft = withoutKeys(params, []);
+  const query = parseQuery(draft.get("q"));
+  const groups = [];
+  const body = el("div", { class: "fbody" });
+  for (const f of FACETS) {
+    const totals = tally(KB.records.flatMap(f.values));
+    for (const v of draft.getAll(f.key)) if (!totals.has(v)) totals.set(v, 0);
+    if (!totals.size) continue;
+    const values = [...totals.keys()].sort(f.order ? (a, b) => f.order(a) - f.order(b)
+      : (a, b) => totals.get(b) - totals.get(a) || a.localeCompare(b));
+    // Each value is one toggle button; values flow into rows (no inner scrolling).
+    const rows = new Map(values.map(v => {
+      const n = el("span", { class: "n" });
+      const btn = el("button", { type: "button", class: `opt${f.key === "kind" ? ` k-${v}` : ""}`, "aria-pressed": "false", onclick: () => {
+        const rest = draft.getAll(f.key).filter(x => x !== v);
+        draft.delete(f.key);
+        for (const x of btn.getAttribute("aria-pressed") === "true" ? rest : [...rest, v]) draft.append(f.key, x);
+        update();
+      } }, el("span", {}, kindName(v)), n);
+      return [v, { btn, n }];
+    }));
+    const find = values.length > 15 ? el("input", { type: "search", placeholder: `Find ${f.label.toLowerCase()}…`, oninput: e => {
+      const q = e.target.value.toLowerCase();
+      for (const [v, x] of rows) x.btn.hidden = !!q && x.btn.getAttribute("aria-pressed") !== "true" &&
+        !v.toLowerCase().includes(q) && !kindName(v).toLowerCase().includes(q);
+    } }) : null;
+    const clear = el("button", { type: "button", class: "link", onclick: () => { draft.delete(f.key); update(); } }, "clear");
+    groups.push({ f, rows, clear });
+    body.append(el("fieldset", { class: "fgroup" }, el("legend", {}, `${f.label} `, clear), find,
+      el("div", { class: "opts" }, [...rows.values()].map(x => x.btn))));
+  }
+  const dateInput = key => {
+    const input = el("input", { type: "date", onchange: () => { input.value ? draft.set(key, input.value) : draft.delete(key); update(); } });
+    return input;
+  };
+  const from = dateInput("from"), to = dateInput("to");
+  const clearDates = el("button", { type: "button", class: "link", onclick: () => { draft.delete("from"); draft.delete("to"); update(); } }, "clear");
+  body.append(el("fieldset", { class: "fgroup" }, el("legend", {}, "Updated ", clearDates),
+    el("div", { class: "dates" }, el("label", {}, "from", from), el("label", {}, "to", to))));
+
+  const show = el("button", { type: "button", class: "primary", onclick: () => { dlg.close(); go("records", draft); } });
+  const dlg = el("dialog", { class: "filters", "aria-label": "Filters",
+      onclose: () => dlg.remove(), onclick: e => { if (e.target === dlg) dlg.close(); } },
+    el("div", { class: "fhead" }, el("h2", {}, "Filters"),
+      draft.get("q") ? el("span", { class: "muted small" }, `Counts include the search “${draft.get("q")}”.`) : null,
+      el("button", { type: "button", class: "close", title: "Close without changes (Esc)", onclick: () => dlg.close() }, "×")),
+    body,
+    el("div", { class: "ffoot" },
+      el("button", { type: "button", onclick: () => { for (const k of FILTER_KEYS) draft.delete(k); update(); } }, "Clear all"),
+      el("span", { class: "grow" }),
+      el("button", { type: "button", onclick: () => dlg.close() }, "Cancel"), show));
+  function update() {
+    for (const { f, rows, clear } of groups) {
+      const counts = tally(KB.records.filter(r => matches(r, draft, query, f.key)).flatMap(f.values));
+      const chosen = draft.getAll(f.key);
+      clear.hidden = !chosen.length;
+      for (const [v, x] of rows) {
+        const n = counts.get(v) || 0;
+        x.btn.setAttribute("aria-pressed", String(chosen.includes(v)));
+        x.n.textContent = n;
+        x.btn.classList.toggle("zero", !n && !chosen.includes(v));
+      }
+    }
+    from.value = draft.get("from") || "";
+    to.value = draft.get("to") || "";
+    clearDates.hidden = !from.value && !to.value;
+    const n = KB.records.filter(r => matches(r, draft, query)).length;
+    show.textContent = `Show ${n} record${n === 1 ? "" : "s"}`;
+  }
+  update();
+  document.body.append(dlg);
+  dlg.showModal();
+  show.focus();
+}
+
+function resultRow(r, terms, on) {
+  const p = new URLSearchParams(current.params);
+  p.set("open", r.id);
+  const snippet = (r.statement || "").slice(0, 300);
+  return el("div", { class: `result k-${r.kind}${on ? " on" : ""}${FADED.has(r.status) ? " faded" : ""}`,
+      onclick: () => { rowClicked = true; go("records", p); } },
+    el("div", { class: "row-head" }, statusMark(r), el("span", { class: "id" }, r.id), kindTag(r.kind), statusEl(r.status), newBadge(r),
+      el("span", { class: "muted small" }, fmtDate(r.updated_at).slice(0, 10)),
+      r._creators.length ? el("span", { class: "persons small" }, r._creators.map(c => personTag(c))) : null),
+    el("div", { class: "title" }, ...highlight(r.title || "", terms)),
+    el("div", { class: "snip" }, ...highlight(snippet, terms)));
+}
+</script>
+<script>
+"use strict";
+// ------------------------------------------------------------------ record detail
+const ID_LIST_FIELDS = new Set(LINK_FIELDS);
+function fieldValue(name, value, terms) {
+  if (ID_LIST_FIELDS.has(name)) return el("div", { class: "chips-col" }, asList(value).map(id => linkChip(id)));
+  if (name === "sources") return el("div", {}, asList(value).map(srcChip));
+  if (name === "topics") return el("div", {}, asList(value).map(t =>
+    el("a", { class: "chip", href: hashFor("records", new URLSearchParams({ topic: t })) }, t)));
+  if (name === "status") return statusEl(value);
+  if (name === "resolution" && value && typeof value === "object")
+    return el("div", {}, el("div", { class: "value" }, ...richText(String(value.note || ""), terms)),
+      asList(value.ids).length ? el("div", {}, "→ ", asList(value.ids).map(id => [recLink(id), " "])) : null);
+  if (name === "origin" && value && typeof value === "object")
+    return el("div", {}, [value.type, value.by, value.at && fmtDate(value.at), value.channel].filter(Boolean).join(" · "),
+      value.reason ? el("div", { class: "small muted" }, ...richText(String(value.reason), terms)) : null);
+  if (name === "options" && Array.isArray(value)) return el("ol", {}, value.map(o => el("li", {}, ...richText(String(o), terms))));
+  if (name.endsWith("_at") && typeof value === "string") return fmtDate(value);
+  if (typeof value === "string") return el("div", { class: "value" }, ...richText(value, terms));
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return el("pre", { class: "json" }, JSON.stringify(value, null, 2));
+}
+const plain = r => Object.fromEntries(Object.entries(r).filter(([k]) => !k.startsWith("_")));
+const META_FIELDS = new Set(["id", "kind", "title", "status", "topics", "related", "origin", "created_by", "created_at",
+  "updated_at", "created_rev", "updated_rev"]);
+function metaBlock(r) {
+  const o = r.origin || {};
+  const from = [o.type && kindName(o.type), o.by && `by ${o.by}`, o.at && `on ${fmtDate(o.at)}`, o.channel && `via ${o.channel}`]
+    .filter(Boolean).join(" ");
+  const updated = r.updated_rev !== r.created_rev ? ` · updated ${fmtDate(r.updated_at)} (rev ${r.updated_rev})` : "";
+  return el("div", { class: "meta small muted" },
+    from ? el("div", {}, el("b", {}, "From: "), from, ORIGIN_HELP[o.type] ? ` – ${ORIGIN_HELP[o.type]}` : "") : null,
+    o.reason ? el("div", {}, ...richText(String(o.reason), [])) : null,
+    el("div", {}, el("b", {}, "Stored: "), `by ${r.created_by || "?"} · ${fmtDate(r.created_at)} (rev ${r.created_rev ?? "?"})`, updated));
+}
+
+function recordDetail(id, terms) {
+  const r = KB.byId.get(id);
+  const closed = new URLSearchParams(current.params);
+  closed.delete("open");
+  const close = el("button", { title: "Close (Esc)", onclick: () => go("records", closed) }, "×");
+  const box = el("div", { class: "card detail" });
+  if (!r) return box.append(close, el("p", {}, `No record ${id} in revision ${KB.revision}.`)), box;
+  // Content first; bookkeeping (where it came from, who stored it, when) in the small block at the end.
+  // "related" is shown with the other links below, together with why each record is linked.
+  const keys = [...VIEW_ORDER.filter(k => k in r && !META_FIELDS.has(k)),
+    ...Object.keys(r).filter(k => !k.startsWith("_") && !VIEW_ORDER.includes(k) && !META_FIELDS.has(k))];
+  const copy = el("button", { onclick: async () => {
+    try { await navigator.clipboard.writeText(JSON.stringify(plain(r), null, 2)); copy.textContent = "Copied"; }
+    catch (e) { copy.textContent = "Copy not allowed here"; }
+  } }, "Copy JSON");
+  box.append(
+    el("div", { class: "head" }, statusMark(r), el("span", { class: "id" }, r.id), kindTag(r.kind), statusEl(r.status), newBadge(r),
+      el("span", { style: "margin-left:auto" }, copy, " ", close)),
+    el("h2", {}, ...highlight(r.title || "", terms)),
+    // Node.append writes null as the text "null", so an absent part is left out, not passed.
+    ...(asList(r.topics).length ? [el("div", { class: "topics" }, fieldValue("topics", r.topics, terms))] : []),
+    ...keys.map(k => el("div", { class: "field" }, el("div", { class: "name" }, k.replace(/_/g, " ")), fieldValue(k, r[k], terms))));
+  const links = (title, map) => map?.size ? el("div", { class: "field" }, el("div", { class: "name" }, `${title} (${map.size})`),
+    el("div", { class: "chips-col" }, [...map.entries()].sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }))
+      .map(([other, why]) => linkChip(other, why.join(", "))))) : null;
+  // Links already shown in a content field above (rules, basis, supersedes, resolution...) are not repeated.
+  const shownAbove = new Set(keys);
+  const out = new Map([...(KB.out.get(id) || new Map())].filter(([, why]) => !why.every(w => shownAbove.has(w))));
+  box.append(...[links("Links to", out), links("Linked from", KB.back.get(id)), connections(id)].filter(Boolean));
+  const history = el("div", { class: "field" }, el("div", { class: "name" }, "Log and history"));
+  if (KB.journal) history.append(timeline(id, terms));
+  else {  // The journal can be large, so it loads on the first opened record, then stays.
+    const wait = el("p", { class: "muted small" }, "Loading journal…");
+    history.append(wait);
+    loadJournal().then(() => wait.replaceWith(timeline(id, terms)))
+      .catch(e => { wait.textContent = `Journal unavailable: ${e.message}`; });
+  }
+  box.append(history, metaBlock(r));
+  return box;
+}
+
+function timeline(id, terms) {
+  const entries = (KB.journalById.get(id) || []).slice().sort((a, b) => a.rev - b.rev || (a.n || 0) - (b.n || 0));
+  if (!entries.length) return el("p", { class: "muted" }, "No journal entries.");
+  return el("div", { class: "timeline" }, entries.map(e => el("div", { class: "entry" },
+    el("div", { class: "when" }, el("a", { href: `#journal?open=${e.rev}`, title: "Open this write in the journal" }, `rev ${e.rev}`), ` · ${fmtDate(e.at)} · ${e.by || "?"} · ${e.type}${e.field ? " · " + e.field : ""}`),
+    e.type === "log" ? el("div", {}, el("div", { class: "value" }, ...richText(String(e.text || ""), terms)),
+        e.origin ? el("div", { class: "small muted" }, "origin: ", [e.origin.type, e.origin.by, e.origin.at].filter(Boolean).join(" · ")) : null)
+      : e.type === "history" ? el("div", {}, el("span", { class: "small muted" }, "replaced value:"),
+        typeof e.value === "string" ? el("div", { class: "value" }, ...richText(e.value, terms)) : el("pre", { class: "json" }, JSON.stringify(e.value, null, 2)))
+      : el("div", {}, e.note ? el("div", {}, ...richText(String(e.note), terms)) : null,
+        el("div", { class: "small muted" }, asList(e.ops).filter(o => o && o.id === id).map(o => o.op).join(", "))))));
+}
+
+// ------------------------------------------------------------------ sources
+const PREP_HELP = {
+  prepared: "its text is stored in the KB and can be searched",
+  stale: "the file changed after it was prepared",
+  failed: "preparing it did not work",
+};
+const prepStatus = s => s.preparation?.status || "not prepared";
+const SOURCE_SORTS = {
+  id: (a, b) => a.source_id.localeCompare(b.source_id, undefined, { numeric: true }),
+  cited: (a, b) => (KB.srcUse.get(b.source_id) || []).length - (KB.srcUse.get(a.source_id) || []).length || SOURCE_SORTS.id(a, b),
+  registered: (a, b) => (b.registered_at || "").localeCompare(a.registered_at || "") || SOURCE_SORTS.id(a, b),
+  title: (a, b) => (a.title || "").localeCompare(b.title || "") || SOURCE_SORTS.id(a, b),
+};
+VIEWS.sources = (target, params) => {
+  const q = (params.get("q") || "").toLowerCase(), open = params.get("open"), prep = params.get("prep") || "";
+  const sort = params.get("sort") || "id";
+  const rows = KB.sources.filter(s => (!q || strings(s).join("\n").toLowerCase().includes(q)) &&
+    (!prep || (prep === "yes") === (prepStatus(s) === "prepared"))).sort(SOURCE_SORTS[sort] || SOURCE_SORTS.id);
+  const set = (key, value) => { const p = new URLSearchParams(params); value ? p.set(key, value) : p.delete(key); go("sources", p); };
+
+  // Search, sort and the prepared filter sit in the sticky header, like on the Records page.
+  const search = el("input", { type: "search", value: params.get("q") || "", autofocus: !open, placeholder: "Search sources: title, path, ID…" });
+  let timer;
+  search.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => set("q", search.value), 250); });
+  search.addEventListener("keydown", e => { if (e.key === "Enter") { clearTimeout(timer); set("q", search.value); } });
+  const select = (key, value, options) => el("select", { onchange: e => set(key, e.target.value) },
+    options.map(([v, label]) => el("option", { value: v, selected: v === value }, label)));
+  $("#subbar").append(el("div", { class: "toolbar" }, search,
+    select("prep", prep, [["", "All sources"], ["yes", "Prepared"], ["no", "Not prepared"]]),
+    select("sort", sort, [["id", "ID"], ["cited", "Most cited"], ["registered", "Recently registered"], ["title", "Title"]]),
+    el("span", { class: "muted small" }, `${rows.length} of ${KB.sources.length} sources`)));
+
+  const list = el("div", {}, rows.length ? rows.map(s => sourceRow(s, s.source_id === open, params))
+    : el("p", { class: "muted" }, KB.sources.length ? "No source matches." : "No sources are registered in this KB."));
+  const layout = el("div", { id: "sources", class: open ? `with-detail${params.get("wide") ? " wide" : ""}` : "" }, el("section", {}, list));
+  if (open) layout.append(el("section", { id: "detail" }, sourceDetail(open, params)));
+  target.append(layout);
+  appear([...list.querySelectorAll(".result")], "list", listKey("sources", params));
+  if (open) appear([...layout.querySelector("#detail .detail").children], "detail", `source:${open}`);
+  const row = list.querySelector(".result.on");
+  if (row && matchMedia("(min-width: 901px)").matches) revealRow(row, true);
+};
+function sourceRow(s, on, params) {
+  const p = new URLSearchParams(params);
+  p.set("open", s.source_id);
+  const where = srcWhere(s), cited = (KB.srcUse.get(s.source_id) || []).length, status = prepStatus(s);
+  return el("div", { class: `result src${on ? " on" : ""}`, onclick: () => { rowClicked = true; go("sources", p); } },
+    el("div", { class: "row-head" }, el("span", { class: "id" }, s.source_id),
+      el("span", { class: `badge ${status.replace(/ /g, "-")}` }, status),
+      s.locator?.type ? el("span", { class: "kind" }, s.locator.type) : null,
+      el("span", { class: "muted small" }, [fmtDate(s.registered_at).slice(0, 10), s.by].filter(Boolean).join(" · ")),
+      el("span", { class: "cited muted small" }, cited ? `cited by ${cited}` : "not cited")),
+    el("div", { class: "title" }, s.title || where || s.source_id),
+    where ? el("div", { class: "where", title: where }, shortWhere(where)) : null);
+}
+// A file path as a file:// link, Windows drive paths too. Browsers follow it only from a page opened as a file,
+// so a served page offers Copy path alone.
+function fileHref(path) {
+  const parts = path.replace(/\\/g, "/").split("/");
+  const enc = parts.map((seg, i) => i === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)).join("/");
+  return "file://" + (enc.startsWith("/") ? "" : "/") + enc;
+}
+const SOURCE_SHOWN = new Set(["source_id", "title", "locator", "sha256", "size_bytes", "registered_at", "registered_rev", "by", "preparation"]);
+function sourceDetail(id, params) {
+  const closed = new URLSearchParams(params);
+  closed.delete("open");
+  const close = el("button", { title: "Close (Esc)", onclick: () => go("sources", closed) }, "×");
+  const box = el("div", { class: "card detail" });
+  const s = KB.srcById.get(id);
+  if (!s) return box.append(close, el("p", {}, `No source ${id} in revision ${KB.revision}.`)), box;
+  const field = (name, ...content) => el("div", { class: "field" }, el("div", { class: "name" }, name), ...content);
+  const loc = s.locator || {}, where = srcWhere(s), status = prepStatus(s), prep = s.preparation;
+  const href = loc.url || (loc.path && location.protocol === "file:" ? fileHref(loc.path) : "");
+  const citing = [...(KB.srcUse.get(id) || [])].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  box.append(
+    el("div", { class: "head" }, el("span", { class: "id" }, id), el("span", { class: `badge ${status.replace(/ /g, "-")}` }, status),
+      el("span", { style: "margin-left:auto" },
+        prep ? el("button", { type: "button", title: "Give the source the full width (hide the list)", onclick: () => {
+          const p = new URLSearchParams(params);
+          p.get("wide") ? p.delete("wide") : p.set("wide", "1");
+          go("sources", p);
+        } }, params.get("wide") ? "Show list" : "Wide") : null, " ",
+        copyButton("Copy JSON", () => JSON.stringify(s, null, 2)), " ", close)),
+    el("h2", {}, s.title || where || id),
+    field(`Location${loc.type ? ` (${loc.type})` : ""}`, where ? el("div", { class: "path" }, where) : el("p", { class: "muted" }, "none recorded"),
+      where ? el("div", { class: "actions" }, copyButton(loc.url ? "Copy URL" : "Copy path", () => where),
+        href ? el("a", { class: "button", href, target: "_blank", rel: "noopener noreferrer" }, "Open") : null) : null),
+    field("Registered", el("div", {}, [s.by && `by ${s.by}`, s.registered_at && `on ${fmtDate(s.registered_at)}`,
+      s.registered_rev != null && `(rev ${s.registered_rev})`].filter(Boolean).join(" ") || "–"),
+      s.size_bytes != null ? el("div", { class: "muted small" }, `Size when registered: ${fmtSize(s.size_bytes)}`) : null),
+    field("Preparation", prep ? [
+      el("div", {}, el("span", { class: `badge ${status}` }, status), " ", PREP_HELP[status] || "",
+        prep.level ? el("span", { class: "muted" }, ` · level: ${kindName(prep.level)}`) : null),
+      el("div", { class: "muted small" }, [prep.prepared_at && `prepared ${fmtDate(prep.prepared_at)}`,
+        prep.version != null && `version ${prep.version}`, prep.preparer_version != null && `preparer ${prep.preparer_version}`,
+        prep.path && `file ${prep.path}`].filter(Boolean).join(" · ")),
+      prep.coverage ? el("ul", { class: "plain small" }, Object.entries(prep.coverage).map(([k, v]) =>
+        el("li", {}, el("span", { class: "muted" }, `${kindName(k)}: `), typeof v === "string" ? v : JSON.stringify(v)))) : null]
+      : el("div", { class: "muted" }, "Not prepared: records can cite this source, but its text is not stored in the KB.")),
+    ...Object.keys(s).filter(k => !SOURCE_SHOWN.has(k)).map(k => field(k.replace(/_/g, " "), fieldValue(k, s[k], []))),
+    field(`Cited by (${citing.length})`, citing.length ? [
+      cappedChips(citing, 6),
+      el("div", { class: "actions", style: "margin-top:8px" },
+        el("button", { type: "button", onclick: () => go("records", new URLSearchParams({ source: id })) },
+          `Show ${citing.length === 1 ? "this record" : `these ${citing.length} records`} in Records`))]
+      : el("p", { class: "muted" }, "No record cites this source.")));
+  const sums = [["Source file SHA-256 when registered", s.sha256], ["Source file SHA-256 when prepared", prep?.source_sha256],
+    ["Prepared text SHA-256", prep?.prepared_sha256]].filter(([, v]) => v);
+  if (sums.length) box.append(el("details", { class: "integrity field" }, el("summary", {}, "Integrity"),
+    sums.map(([label, v]) => [el("div", { class: "muted small" }, label), el("div", { class: "path" }, v)])));
+  if (prep) box.append(sourceContent(id));
+  return box;
+}
+function cappedChips(ids, limit) {
+  const box = el("div", { class: "chips-col" }, ids.slice(0, limit).map(rid => linkChip(rid)));
+  if (ids.length > limit) {
+    const more = el("button", { type: "button", class: "link", onclick: () => { more.remove(); box.append(...ids.slice(limit).map(rid => linkChip(rid))); } },
+      `Show all ${ids.length}`);
+    box.append(el("div", {}, more));
+  }
+  return box;
+}
+
+// ------------------------------------------------------------------ source content (prepared text)
+const CONTENT_STATUS = {
+  changed: "The prepared file no longer matches what was recorded, so its text is not shown. Prepare the source again.",
+  missing: "The prepared file is missing from the KB folder.",
+};
+function sourceContent(id) {
+  const box = el("div", { class: "field" }, el("div", { class: "name" }, "Content"),
+    el("p", { class: "muted small" }, "Loading the prepared text…"));
+  loadSourceContent(id).then(({ status, rows }) => {
+    box.lastChild.remove();
+    if (CONTENT_STATUS[status]) return box.append(el("p", { class: "muted" }, CONTENT_STATUS[status]));
+    const meta = rows.find(r => r.type === "meta") || {};
+    // Readable text first (in file order), then structure: symbols, imports, metadata, inventories.
+    const all = groupParts(rows.filter(r => r.type !== "meta"));
+    const readable = p => p.table || typeof p.rows[0].text === "string";
+    const parts = [...all.filter(readable), ...all.filter(p => !readable(p))];
+    const list = el("div", {});
+    const count = el("span", { class: "muted small" });
+    const find = el("input", { type: "search", placeholder: "Find in this source…" });
+    const draw = () => {
+      const terms = parseQuery(find.value).terms;
+      const hits = terms.length ? parts.filter(p => terms.every(t => p.text.includes(t))) : parts;
+      count.textContent = terms.length ? `${hits.length} of ${parts.length} parts match` : `${parts.length} parts`;
+      list.replaceChildren();
+      const page = 300;
+      const more = shown => {
+        list.querySelector(".more")?.remove();
+        list.append(...hits.slice(shown, shown + page).map(p => p.render(terms)));
+        if (hits.length > shown + page)
+          list.append(el("button", { class: "more", onclick: () => more(shown + page) }, `Show more (${hits.length - shown - page} left)`));
+      };
+      more(0);
+    };
+    let timer;
+    find.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(draw, 150); });
+    box.append(...[el("div", { class: "content-tools" }, find, count,
+      meta.parser ? el("span", { class: "muted small" }, `read by ${meta.parser}`) : null),
+      status === "unchecked" ? el("p", { class: "muted small" }, "This browser could not check the prepared file against its recorded hash.") : null,
+      parts.length ? list : el("p", { class: "muted" }, "The prepared file has no content parts.")].filter(Boolean));
+    draw();
+  }).catch(e => { box.lastChild.textContent = `Content unavailable: ${e.message}`; });
+  return box;
+}
+// One part per row; consecutive table rows of the same table become one part (one table).
+function groupParts(rows) {
+  const parts = [];
+  for (const row of rows) {
+    const table = row.type === "table_row" ? String(row.locator || "").split("/")[0] : null;
+    const last = parts[parts.length - 1];
+    if (table && last?.table === table) { last.rows.push(row); last.text += "\n" + strings(row).join("\n").toLowerCase(); continue; }
+    const part = { table, rows: [row], text: strings(row).join("\n").toLowerCase() };
+    part.render = terms => renderPart(part, terms);
+    parts.push(part);
+  }
+  return parts;
+}
+function renderPart(part, terms) {
+  const row = part.rows[0];
+  const head = el("div", { class: "loc" }, [part.table || row.locator, kindName(row.type), row.html_tag].filter(Boolean).join(" · "));
+  if (part.table) {
+    const heading = row.data?.heading;
+    return el("div", { class: "part" }, head, heading ? el("div", { class: "small muted" }, ...highlight(String(heading), terms)) : null,
+      el("table", {}, part.rows.map(r => el("tr", {}, asList(r.data?.cells).map(c => el("td", {}, ...highlight(String(c ?? ""), terms)))))));
+  }
+  if (typeof row.text === "string")
+    return el("div", { class: "part" }, head, row.type === "code_chunk"
+      ? el("pre", { class: "code" }, ...highlight(row.text, terms)) : el("div", { class: "text" }, ...highlight(row.text, terms)));
+  const data = row.data ?? Object.fromEntries(Object.entries(row).filter(([k]) => !["type", "locator"].includes(k)));
+  const flat = v => Array.isArray(v) && v.every(x => x == null || typeof x !== "object");
+  const value = v => flat(v) ? highlight(v.length ? v.join(", ") : "–", terms)
+    : v != null && typeof v === "object" ? el("pre", { class: "json" }, JSON.stringify(v, null, 2)) : highlight(String(v ?? "–"), terms);
+  return el("div", { class: "part" }, head, data && typeof data === "object" && !Array.isArray(data)
+    ? el("dl", {}, Object.entries(data).map(([k, v]) => [el("dt", {}, kindName(k)), el("dd", {}, value(v))]))
+    : value(data));
+}
+
+// ------------------------------------------------------------------ journal (one entry per committed write)
+function journalIndex() {  // once per loaded journal: writes, entries per revision, history per (id, field), writer colours
+  if (KB.writesFor === KB.journal) return;
+  KB.writesFor = KB.journal;
+  KB.byRev = new Map();
+  KB.histByKey = new Map();
+  for (const e of KB.journal) {
+    if (e.type === "write") continue;
+    KB.byRev.set(e.rev, [...(KB.byRev.get(e.rev) || []), e]);
+    if (e.type === "history") KB.histByKey.set(`${e.id}\n${e.field}`, [...(KB.histByKey.get(`${e.id}\n${e.field}`) || []), e]);
+  }
+  for (const list of KB.histByKey.values()) list.sort((a, b) => a.rev - b.rev || (a.n || 0) - (b.n || 0));
+  KB.writes = KB.journal.filter(e => e.type === "write").sort((a, b) => b.rev - a.rev);
+  const counts = tally(KB.writes.map(w => w.by || "?"));
+  KB.writerColor = new Map([...counts.keys()].sort((a, b) => counts.get(b) - counts.get(a) || a.localeCompare(b))
+    .map(w => [w, personColor(w)]));
+  for (const w of KB.writes) {
+    w._ids = uniq(asList(w.ops).map(o => o?.id || (o?.op === "core" ? "core" : null)).filter(Boolean));
+    w._ops = uniq(asList(w.ops).map(o => o?.op).filter(Boolean));
+    w._t = Date.parse(w.at) || 0;
+    w._text = [w.note, w.by, ...w._ids, ...strings(KB.byRev.get(w.rev) || []),
+      ...w._ids.map(id => KB.byId.get(id)?.title || KB.srcById.get(id)?.title || "")].filter(Boolean).join("\n").toLowerCase();
+  }
+}
+function writeMatches(w, params, query, withTime = true) {
+  if (params.get("by") && (w.by || "?") !== params.get("by")) return false;
+  if (params.get("op") && !w._ops.includes(params.get("op"))) return false;
+  if (query.terms.some(t => !w._text.includes(t))) return false;
+  if (query.ids.length && !w._ids.some(id => query.ids.some(re => re.test(id)))) return false;
+  const day = (w.at || "").slice(0, 10);
+  if (params.get("from") && day < params.get("from")) return false;
+  if (params.get("to") && day > params.get("to")) return false;
+  if (withTime && params.get("t0") && (w._t < +params.get("t0") || w._t >= +params.get("t1"))) return false;
+  return true;
+}
+const JOURNAL_FILTERS = ["q", "by", "op", "from", "to", "t0", "t1"];
+function setJournal(params, changes) {
+  const p = new URLSearchParams(params);
+  p.delete("open");
+  for (const [k, v] of Object.entries(changes)) v === "" || v == null ? p.delete(k) : p.set(k, v);
+  go("journal", p);
+}
+const fmtTime = at => (at || "").slice(11, 19);
+const writeColor = w => KB.writerColor.get(w.by || "?") || "var(--muted)";
+
+VIEWS.journal = async (target, params) => {
+  const ticket = current;
+  target.append(el("p", { class: "muted" }, "Loading journal…"));
+  try { await loadJournal(); } catch (e) {
+    target.replaceChildren(el("p", { class: "errors" }, `Journal unavailable: ${e.message}`)); return;
+  }
+  if (current !== ticket) return;
+  journalIndex();
+  const query = parseQuery(params.get("q"));
+  const inRange = KB.writes.filter(w => writeMatches(w, params, query, false));  // the strip shows every time
+  const writes = inRange.filter(w => writeMatches(w, params, query));
+  KB.journalList = writes;
+  const open = params.get("open") ? Number(params.get("open")) : null;
+
+  // Header: search, writer, kind of change, dates.
+  // Not focused on load, so j / k step through writes at once; "/" focuses it.
+  const search = el("input", { type: "search", value: params.get("q") || "",
+    placeholder: "Search notes, log text, values, IDs (TASK-0020)…  ( / )" });
+  let timer;
+  search.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => setJournal(params, { q: search.value }), 250); });
+  search.addEventListener("keydown", e => { if (e.key === "Enter") { clearTimeout(timer); setJournal(params, { q: search.value }); } });
+  const opCounts = tally(KB.writes.flatMap(w => w._ops));
+  const date = key => el("input", { type: "date", title: key === "from" ? "From day" : "To day", value: params.get(key) || "",
+    onchange: e => setJournal(params, { [key]: e.target.value }) });
+  const filtered = JOURNAL_FILTERS.some(k => params.get(k));
+  $("#subbar").append(el("div", { class: "toolbar" }, search,
+    el("select", { onchange: e => setJournal(params, { by: e.target.value }) }, el("option", { value: "" }, "All writers"),
+      [...KB.writerColor.keys()].map(w => el("option", { value: w, selected: w === params.get("by") }, w))),
+    el("select", { onchange: e => setJournal(params, { op: e.target.value }) }, el("option", { value: "" }, "All changes"),
+      [...opCounts.keys()].sort().map(op => el("option", { value: op, selected: op === params.get("op") }, `${op} (${opCounts.get(op)})`))),
+    date("from"), date("to"),
+    el("span", { class: "muted small" }, `${writes.length} of ${KB.writes.length} writes`),
+    filtered ? el("button", { type: "button", onclick: () => go("journal", new URLSearchParams()) }, "Clear") : null));
+
+  // Writes, newest first, under day headings.
+  const list = el("div", {});
+  const page = 150;
+  const drawMore = (shown, count) => {
+    list.querySelector(".more")?.remove();
+    let day = shown ? (writes[shown - 1].at || "").slice(0, 10) : null;
+    for (const w of writes.slice(shown, shown + count)) {
+      const d = (w.at || "").slice(0, 10);
+      if (d !== day) {
+        day = d;
+        const n = writes.filter(x => (x.at || "").slice(0, 10) === d).length;
+        list.append(el("h3", { class: "group" }, d || "no date", el("span", { class: "muted" }, ` · ${n} write${n === 1 ? "" : "s"}`)));
+      }
+      list.append(writeRow(w, w.rev === open, params, query.terms));
+    }
+    if (writes.length > shown + count)
+      list.append(el("button", { class: "more", onclick: () => drawMore(shown + count, page) }, `Show more (${writes.length - shown - count} left)`));
+  };
+  if (writes.length) drawMore(0, Math.max(page, writes.findIndex(w => w.rev === open) + 21));
+  else list.append(el("p", { class: "muted" }, "No write matches."));
+  const layout = el("div", { id: "journal", class: open != null ? "with-detail" : "" }, el("section", {}, list));
+  if (open != null) layout.append(el("section", { id: "detail" }, writeDetail(open, writes, params, query.terms)));
+  const strip = activityStrip(inRange, params);
+  target.replaceChildren(...[strip, layout].filter(Boolean));
+  const jkey = listKey("journal", params);
+  if (strip && (appeared.get("list")?.key !== jkey || performance.now() - appeared.get("list").at < 700) && !appearQuiet &&
+      !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    const bars = strip.querySelector(".bars");  // the activity bars grow up one after another
+    [...bars.children].forEach((b, i) => b.style.setProperty("--bi", i));
+    bars.style.setProperty("--ad", `${Math.max(0, (KB.introUntil || 0) - performance.now())}ms`);
+    bars.classList.add("grow");
+    setTimeout(() => bars.classList.remove("grow"), 2000);
+  }
+  appear([...list.children].filter(n => n.matches(".result, h3.group")), "list", jkey);
+  if (open != null) appear([...layout.querySelector("#detail .detail").children], "detail", `write:${open}`);
+  const row = list.querySelector(".result.on");
+  const clicked = rowClicked;
+  rowClicked = false;
+  if (row && matchMedia("(min-width: 901px)").matches) revealRow(row, clicked);
+};
+
+function touchedTag(id) {
+  if (id === "core") return el("span", { class: "badge" }, "KB settings");
+  const r = KB.byId.get(id);
+  return el("span", { class: r ? `ktag k-${r.kind}` : "badge", title: r?.title || KB.srcById.get(id)?.title || "" }, id);
+}
+function writeRow(w, on, params, terms) {
+  const p = new URLSearchParams(params);
+  p.set("open", w.rev);
+  const summary = [...tally(asList(w.ops).map(o => o?.op || "?"))].map(([op, n]) => `${n} ${op}`).join(" · ");
+  return el("div", { class: `result${on ? " on" : ""}`, style: `--k: ${writeColor(w)}`,
+      onclick: () => { rowClicked = true; go("journal", p); } },
+    el("div", { class: "row-head" }, el("span", { class: "id" }, `rev ${w.rev}`), personTag(w.by),
+      KB.seen != null && w.rev > KB.seen ? el("span", { class: "badge new", title: `after revision ${KB.seen}, your last visit` }, "new") : null,
+      el("span", { class: "muted small" }, fmtTime(w.at)), el("span", { class: "cited muted small" }, summary)),
+    w.note ? el("div", { class: "title" }, ...highlight(String(w.note), terms)) : null,
+    w._ids.length ? el("div", { class: "touched" }, w._ids.slice(0, 12).map(touchedTag),
+      w._ids.length > 12 ? el("span", { class: "muted small" }, `+${w._ids.length - 12}`) : null) : null);
+}
+
+// Bars of writes over time, stacked by writer. The bar size adapts to the span: seconds for a fast scripted
+// session, days or weeks for a KB built over months. A bar click narrows the list to that time.
+const BAR_STEPS = [1, 2, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 10800, 21600, 43200, 86400, 172800, 604800, 1209600, 2592000, 7776000, 31536000]
+  .map(sec => sec * 1000);
+function stepName(ms) {
+  const units = [[31536000000, "year"], [2592000000, "30 days"], [604800000, "week"], [86400000, "day"], [3600000, "hour"], [60000, "minute"], [1000, "second"]];
+  for (const [size, name] of units) if (ms % size === 0) {
+    const n = ms / size;
+    return n === 1 ? name : `${n} ${name}s`.replace("30 dayss", "30 days");
+  }
+  return `${ms} ms`;
+}
+function activityStrip(writes, params, { compact = false } = {}) {
+  if (writes.length < 2) return null;
+  const ts = writes.map(w => w._t), min = Math.min(...ts), max = Math.max(...ts);
+  const step = BAR_STEPS.find(sz => Math.floor(max / sz) - Math.floor(min / sz) < 60) || BAR_STEPS[BAR_STEPS.length - 1];
+  const base = Math.floor(min / step);
+  const buckets = Array.from({ length: Math.floor(max / step) - base + 1 }, (_, i) => ({ start: (base + i) * step, by: new Map(), total: 0 }));
+  for (const w of writes) {
+    const b = buckets[Math.floor(w._t / step) - base];
+    b.total++;
+    b.by.set(w.by || "?", (b.by.get(w.by || "?") || 0) + 1);
+    (b.writes ||= []).push(w);
+  }
+  const peak = Math.max(...buckets.map(b => b.total));
+  const days = new Date(min).toISOString().slice(0, 10) !== new Date(max).toISOString().slice(0, 10);
+  const label = t => {
+    const iso = new Date(t).toISOString();
+    if (step >= 86400000) return iso.slice(0, 10);
+    const time = iso.slice(11, step < 60000 ? 19 : 16);
+    return days ? `${iso.slice(5, 10)} ${time}` : time;
+  };
+  const t0 = params.get("t0") ? Number(params.get("t0")) : null;
+  const chosen = buckets.find(b => b.start === t0);
+  const bars = el("div", { class: "bars", role: "group", "aria-label": "Writes over time" }, buckets.map(b => {
+    const writers = [...b.by].sort((x, y) => y[1] - x[1]);
+    return el("button", { type: "button", class: `bar${b.start === t0 ? " on" : t0 != null ? " off" : ""}`, "data-i": buckets.indexOf(b),
+        "aria-label": `${label(b.start)}–${label(b.start + step)} UTC: ${b.total} write${b.total === 1 ? "" : "s"}` +
+          (writers.length ? ` (${writers.map(([w, n]) => `${w} ${n}`).join(", ")})` : ""),
+        "aria-disabled": b.total ? null : "true",  // not disabled: disabled buttons get no pointer events, so the popup could not follow
+        onclick: () => b.total && setJournal(params, b.start === t0 ? { t0: "", t1: "" } : { t0: b.start, t1: b.start + step }) },
+      writers.map(([w, n]) => el("div", { class: "seg", style: `height:${(n / peak) * 100}%; background:${KB.writerColor.get(w)}` })));
+  }));
+  const by = params.get("by");
+  const writersHere = [...tally(writes.map(w => w.by || "?"))].sort((a, b) => b[1] - a[1]);
+  const tip = activityTip(writersHere.map(([w]) => w), b => `${label(b.start)}–${label(b.start + step)} UTC`);
+  bars.addEventListener("pointermove", e => {
+    const bar = e.target.closest("button.bar");
+    if (!bar) return tip.hide();
+    tip.show(buckets[Number(bar.dataset.i)], e.clientX, e.clientY);
+  });
+  bars.addEventListener("pointerleave", () => tip.hide());
+  if (compact) return el("div", { class: "strip mini" }, tip.node, bars,
+    el("div", { class: "axis" }, el("span", {}, label(buckets[0].start)), el("span", {}, `each bar = ${stepName(step)}`), el("span", {}, label(buckets[buckets.length - 1].start + step))));
+  return el("div", { class: "card strip" }, tip.node,
+    el("div", { class: "strip-head" }, el("b", {}, "Activity"), el("span", { class: "muted small" }, `each bar = ${stepName(step)} (UTC)`),
+      chosen ? el("span", { class: "fchip" }, el("b", {}, "Time"), el("span", { class: "vals" }, `${label(chosen.start)}–${label(chosen.start + step)}`),
+        el("button", { type: "button", class: "x", "aria-label": "Show all times", onclick: () => setJournal(params, { t0: "", t1: "" }) }, "×")) : null),
+    bars,
+    el("div", { class: "axis" }, el("span", {}, label(buckets[0].start)), el("span", {}, label(buckets[buckets.length - 1].start + step))),
+    el("div", { class: "legend" }, writersHere.map(([w, n]) => el("button", { type: "button", class: w === by ? "on" : "",
+      title: w === by ? "Show all writers" : `Only ${w}`,
+      onclick: () => setJournal(params, { by: w === by ? "" : w }) }, personTag(w), el("span", { class: "muted" }, n)))));
+}
+
+// The popup is built once per strip with a row for every writer, so moving between bars only changes
+// numbers and widths: the CSS transition then animates the split from one bar to the next.
+function activityTip(writers, rangeOf) {
+  const range = el("div", { class: "t-range" }), total = el("div", { class: "t-total" }), notes = el("div", { class: "t-notes" });
+  const stack = el("div", { class: "t-stack" });
+  const rows = writers.map(w => {
+    const color = KB.writerColor.get(w), seg = el("div", { style: `background:${color}` }), fill = el("div", { style: `background:${color}` });
+    const n = el("span", { class: "t-n" });
+    stack.append(seg);
+    const ic = icon(roleOf(w));
+    ic.setAttribute("style", `width:12px;height:12px;color:${color}`);
+    return { w, seg, fill, n, row: el("div", { class: "t-row" }, ic,
+      el("span", { class: "t-name" }, w), n, el("div", { class: "t-bar" }, fill)) };
+  });
+  const node = el("div", { class: "tip", hidden: true, "aria-hidden": "true" }, range, total, stack, rows.map(r => r.row), notes);
+  let showing = null;
+  const widths = b => {
+    for (const r of rows) {
+      const n = b.by.get(r.w) || 0;
+      r.seg.style.width = `${(n / b.total) * 100}%`;
+      r.fill.style.width = `${(n / b.total) * 100}%`;
+    }
+  };
+  return {
+    node,
+    show(b, x, y) {
+      if (b !== showing) {
+        const first = node.hidden;
+        showing = b;
+        range.textContent = rangeOf(b);
+        total.textContent = b.total ? `${b.total} write${b.total === 1 ? "" : "s"}` : "No writes";
+        for (const r of rows) {
+          const n = b.by.get(r.w) || 0;
+          r.n.textContent = n;
+          r.row.classList.toggle("zero", !n);
+        }
+        const list = (b.writes || []).slice().sort((p, q) => p.rev - q.rev);
+        notes.replaceChildren(...list.slice(0, 5).map(w => el("div", {}, el("span", { class: "id" }, `rev ${w.rev} `), w.note || "")),
+          ...(list.length > 5 ? [el("div", { class: "muted" }, `+${list.length - 5} more`)] : []));
+        notes.hidden = !list.length;
+        node.hidden = false;
+        if (first) void node.offsetWidth;  // lay out the zero widths first, so the split grows from zero
+        if (b.total) widths(b);
+      }
+      // Beside the pointer, flipped near the window edges.
+      const w = node.offsetWidth, h = node.offsetHeight, gap = 14;
+      node.style.left = `${x + gap + w > innerWidth ? Math.max(4, x - gap - w) : x + gap}px`;
+      node.style.top = `${y + gap + h > innerHeight ? Math.max(4, y - gap - h) : y + gap}px`;
+    },
+    hide() {
+      if (node.hidden) return;
+      node.hidden = true;
+      showing = null;
+      for (const r of rows) { r.seg.style.width = "0"; r.fill.style.width = "0"; }  // the next hover grows again
+    },
+  };
+}
+
+// ------------------------------------------------------------------ one write: what it changed
+function stepWrite(delta) {
+  const list = KB.journalList || [];
+  if (!list.length) return;
+  const at = list.findIndex(w => String(w.rev) === current.params.get("open"));
+  const next = list[at < 0 ? 0 : at + delta];
+  if (!next) return;
+  const p = new URLSearchParams(current.params);
+  p.set("open", next.rev);
+  rowClicked = true;  // keyboard stepping: scroll only when the row leaves the screen
+  go("journal", p);
+}
+function afterValue(id, field, rev) {  // the value right after this write: the next recorded old value, or today's
+  const next = (KB.histByKey.get(`${id}\n${field}`) || []).find(e => e.rev > rev);
+  if (next) return next.value;
+  return id === "core" ? KB.core[field] : KB.byId.get(id)?.[field];
+}
+const unset = v => v == null || v === "" || (Array.isArray(v) && !v.length);
+const shown = v => typeof v === "string" ? v : JSON.stringify(v);
+// Readable text for a value: lists joined, objects as "key: value" parts (e.g. a topic route: about · lead IDs).
+const pretty = v => v == null ? "" : Array.isArray(v) ? v.map(pretty).join(", ")
+  : typeof v === "object" ? Object.entries(v).map(([k, x]) => `${kindName(k)}: ${pretty(x)}`).join(" · ") : String(v);
+function diffBlock(field, before, after, terms) {
+  const head = el("div", { class: "fname" }, kindName(field));
+  const none = el("span", { class: "muted" }, "(not set)");
+  if (field === "status")
+    return el("div", { class: "diff" }, head, unset(before) ? none : statusEl(before), el("span", { class: "arrow" }, "→"), unset(after) ? none : statusEl(after));
+  if (Array.isArray(before) || Array.isArray(after)) {
+    const b = asList(before).map(shown), a = asList(after).map(shown);
+    const chip = (v, cls) => el("span", { class: `chip ${cls}`, title: cls === "del" ? "removed" : cls === "ins" ? "added" : "kept" },
+      /^[A-Z]+-\d{4,}$/.test(v) && KB.byId.has(v) ? recLink(v) : v);
+    return el("div", { class: "diff" }, head,
+      el("div", {}, b.filter(v => !a.includes(v)).map(v => chip(v, "del")), a.filter(v => !b.includes(v)).map(v => chip(v, "ins")),
+        a.filter(v => b.includes(v)).map(v => chip(v, "kept")), !a.length && !b.length ? none : null));
+  }
+  const isObj = v => v != null && typeof v === "object";
+  if (isObj(before) || isObj(after)) {  // e.g. routes: only the keys that changed
+    const b = isObj(before) ? before : {}, a = isObj(after) ? after : {};
+    const keys = uniq([...Object.keys(b), ...Object.keys(a)]).filter(k => JSON.stringify(b[k]) !== JSON.stringify(a[k]));
+    return el("div", { class: "diff" }, head, keys.length ? keys.map(k => el("div", {}, el("span", { class: "tag" }, kindName(k)),
+      k in b ? el("span", { class: "del" }, ...richText(pretty(b[k]), terms)) : null, k in b && k in a ? el("span", { class: "arrow" }, "→") : null,
+      k in a ? el("span", { class: "ins" }, ...richText(pretty(a[k]), terms)) : el("span", { class: "muted small" }, " removed"))) : el("span", { class: "muted" }, "no visible change"));
+  }
+  const bs = unset(before) ? "" : String(before), as = unset(after) ? "" : String(after);
+  if (bs.length + as.length < 90 && !/\n/.test(bs + as))
+    return el("div", { class: "diff" }, head, bs ? el("span", { class: "del" }, ...richText(bs, terms)) : none,
+      el("span", { class: "arrow" }, "→"), as ? el("span", { class: "ins" }, ...richText(as, terms)) : none);
+  return el("div", { class: "diff" }, head,
+    el("div", { class: "del" }, el("span", { class: "tag" }, "before"), bs ? richText(bs, terms) : "(not set)"),
+    el("div", { class: "ins" }, el("span", { class: "tag" }, "after"), as ? richText(as, terms) : "(not set)"));
+}
+function writeDetail(rev, writes, params, terms) {
+  const closed = new URLSearchParams(params);
+  closed.delete("open");
+  const close = el("button", { title: "Close (Esc)", onclick: () => go("journal", closed) }, "×");
+  const box = el("div", { class: "card detail" });
+  const w = KB.writes.find(x => x.rev === rev);
+  if (!w) return box.append(close, el("p", {}, `No write with revision ${rev}.`)), box;
+  const list = writes.includes(w) ? writes : KB.writes, at = list.indexOf(w);
+  const nav = (target, label, key) => el("button", { type: "button", disabled: !target, title: `${key} key`, onclick: () => {
+    const p = new URLSearchParams(params);
+    p.set("open", target.rev);
+    rowClicked = true;
+    go("journal", p);
+  } }, label);
+  const entries = KB.byRev.get(rev) || [];
+  const ops = asList(w.ops).filter(Boolean);
+  const changes = w._ids.map(id => {
+    const mine = ops.filter(o => (o.id || (o.op === "core" ? "core" : null)) === id);
+    const hist = [], seen = new Set();
+    for (const e of entries) if (e.type === "history" && e.id === id && !seen.has(e.field)) { seen.add(e.field); hist.push(e); }
+    // Fields set with no old value recorded (they were empty before). Core ops name sub-fields ("routes.export");
+    // their old value is kept once for the whole top field.
+    const top = f => String(f).split(".")[0];
+    const fresh = uniq(mine.filter(o => o.field && ["set", "add", "core"].includes(o.op)).map(o => top(o.field))).filter(f => !seen.has(f));
+    const opChips = [...tally(mine.map(o => `${o.op}${o.field ? " " + kindName(top(o.field)) : ""}`))];
+    const logs = entries.filter(e => e.type === "log" && e.id === id);
+    const target = id === "core" ? el("div", {}, el("b", {}, "KB settings"), el("span", { class: "muted small" }, " (core: owner, purpose, pins, topics, current task)"))
+      : SRC_RE.test(id) ? srcChip(id) : linkChip(id);
+    return el("div", { class: "change" }, target,
+      el("div", { class: "ops" }, opChips.map(([label, n]) => el("span", { class: "chip" }, label, n > 1 ? ` ×${n}` : ""))),
+      mine.some(o => o.op === "new") ? el("div", { class: "small muted" }, "Created in this write.") : null,
+      mine.some(o => o.op === "source") ? el("div", { class: "small muted" }, "Registered as a source in this write.") : null,
+      mine.some(o => o.op === "prepare") ? el("div", { class: "small muted" }, "Prepared in this write: its text is now stored in the KB.") : null,
+      hist.map(e => diffBlock(e.field, e.value, afterValue(id, e.field, rev), terms)),
+      fresh.map(f => diffBlock(f, undefined, afterValue(id, f, rev), terms)),
+      logs.map(e => el("div", { class: "logentry" }, el("div", { class: "small muted" }, "log"), ...richText(String(e.text || ""), terms),
+        e.origin ? el("div", { class: "small muted" }, "from ", [e.origin.type && kindName(e.origin.type), e.origin.by, e.origin.at].filter(Boolean).join(" · ")) : null)));
+  });
+  box.append(
+    el("div", { class: "head", style: `--k: ${writeColor(w)}` }, el("span", { class: "id" }, `rev ${w.rev}`), personTag(w.by, true),
+      el("span", { class: "muted small" }, fmtDate(w.at)),
+      el("span", { style: "margin-left:auto" }, nav(list[at + 1], "← Earlier", "j"), " ", nav(list[at - 1], "Later →", "k"), " ", close)),
+    el("h2", {}, ...richText(w.note || "(no note)", terms)),
+    el("p", { class: "muted small" }, `${ops.length} change${ops.length === 1 ? "" : "s"} to ${w._ids.length} item${w._ids.length === 1 ? "" : "s"}.`,
+      " Before → after; “after” is the value right after this write."),
+    ...changes);
+  return box;
+}
+
+// ------------------------------------------------------------------ theme, keys, start
+const THEMES = ["", "light"];  // "" = dark, the default
+function setTheme(t) {
+  if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;
+  try { localStorage.setItem("fist-kb-viewer-theme", t); } catch (e) { /* storage may be blocked */ }
+}
+try { setTheme(localStorage.getItem("fist-kb-viewer-theme") === "light" ? "light" : ""); } catch (e) { /* default theme */ }
+$("#tmbtn").append(icon("history"));
+$("#tmbtn").addEventListener("click", () => {
+  if (current.view === "overview" && tmToggle) tmToggle();
+  else go("overview", new URLSearchParams({ tm: 1 }));  // from another page: the overview with the time machine open
+});
+$("#theme").addEventListener("click", () =>
+  setTheme(THEMES[(THEMES.indexOf(document.documentElement.dataset.theme || "") + 1) % THEMES.length]));
+document.addEventListener("keydown", e => {
+  if (document.querySelector("dialog[open]")) return;  // the dialog handles its own keys (Esc closes it)
+  const typing = ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName);
+  if (e.key === "Escape" && typing) { document.activeElement.blur(); return; }  // leave the field; keys work again
+  if (e.key === "/" && !typing) {  // this page's search box; pages without one go to the records search
+    e.preventDefault();
+    if (!$("#subbar input[type=search]")) go("records", new URLSearchParams());
+    setTimeout(() => $("#subbar input[type=search]")?.focus(), 0);
+    return;
+  }
+  if ((e.key === "j" || e.key === "k") && !typing && !e.ctrlKey && !e.metaKey && !e.altKey && current.view === "journal") stepWrite(e.key === "j" ? 1 : -1);
+  if (e.key === "f" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey && current.view === "records") { e.preventDefault(); openFilters(current.params); }
+  if (e.key === "Escape" && current.params.get("open")) { const p = new URLSearchParams(current.params); p.delete("open"); go(current.view, p); }
+});
+// The header (with the records search and filter bar) is sticky; its height places the detail panel below it.
+new ResizeObserver(() => document.documentElement.style.setProperty("--hdr", `${$("header").offsetHeight}px`)).observe($("header"));
+boot();
+</script>
+</body>
+</html>
