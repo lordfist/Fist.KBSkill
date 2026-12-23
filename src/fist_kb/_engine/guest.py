@@ -139,6 +139,7 @@ def main(argv: list[str]) -> int:
         print(json.dumps(failure(operation, "invalid_request", "invalid_request", f"invalid JSON: {exc}")))
         return 1
     result = reader.read(request)
+    result.pop("reminders", None)  # Advice to the owner of the KB; a guest cannot write.
     if not result.get("ok"):
         print(json.dumps(envelope(operation, False, result, **extra), ensure_ascii=False))
         return 1

@@ -88,6 +88,19 @@ def clip_utf8(text: str, limit: int) -> str:
     return text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
 
 
+def shown(value: Any) -> str:
+    """A caller's value for a message: whole when short, never a large or private payload."""
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return repr(text[:80]) + " (truncated)" if len(text) > 80 else repr(value)
+
+
+def shown_names(values: Iterable[Any]) -> str:
+    """The same for names in a row, without quotes when they are short."""
+    values = list(values)
+    return ", ".join(item if isinstance(item, str) and len(item) <= 80 else shown(item) for item in values[:5]) + \
+        (f" and {len(values) - 5} more" if len(values) > 5 else "")
+
+
 def estimate_tokens(value: Any) -> int:
     # The v07 estimate: compact UTF-8 JSON bytes / 3, rounded up; not a model tokenizer.
     payload = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -328,7 +341,7 @@ def field_problems(field: str, value: Any, state: State, *, kind: str) -> tuple[
         else:
             for item in value:
                 if not TOPIC_RE.fullmatch(item) or len(item) > LIMITS["topic_name"]:
-                    errors.append(f"topic {item!r} must be lowercase letters, digits, _ . - (at most "
+                    errors.append(f"topic {shown(item)} must be lowercase letters, digits, _ . - (at most "
                                   f"{LIMITS['topic_name']} characters)")
             if len(set(value)) != len(value):
                 errors.append("topics contains duplicates")
@@ -341,7 +354,7 @@ def field_problems(field: str, value: Any, state: State, *, kind: str) -> tuple[
         else:
             missing = [item for item in value if item not in known]
             if missing:
-                errors.append(f"{field} names unknown IDs: {', '.join(missing[:5])}")
+                errors.append(f"{field} names unknown IDs: {shown_names(missing)}")
             if len(set(value)) != len(value):
                 errors.append(f"{field} contains duplicates")
             limit = LIMITS["rules" if field == "rules" else "ids"]
@@ -376,7 +389,7 @@ def field_problems(field: str, value: Any, state: State, *, kind: str) -> tuple[
                 over.append(f"resolution.note is {utf8_len(value['note']):,} B; the limit is "
                             f"{LIMITS['resolution_note']:,}")
             ids = value.get("ids", [])
-            if not isinstance(ids, list) or any(item not in state.by_id for item in ids):
+            if not isinstance(ids, list) or any(not isinstance(item, str) or item not in state.by_id for item in ids):
                 errors.append("resolution.ids must list existing record IDs")
     else:
         errors.append(f"{field} is not a field of {kind}")

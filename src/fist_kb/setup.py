@@ -89,8 +89,8 @@ def legacy_result(project: Path, root: Path, **extra: Any) -> dict[str, Any]:
                     "that nothing was lost, selects the new KB and leaves the old one unchanged."}
 
 
-def moved_result(root: Path) -> dict[str, Any]:
-    """Name the reason when a KB is refused only because its folder was moved or copied; empty for any other KB."""
+def moved_result(root: Path, checked: dict[str, Any]) -> dict[str, Any]:
+    """For a KB that did not validate: name the reason when its folder was moved or copied, and any damage besides."""
     try:
         bound = json.loads((root / "core.json").read_bytes().decode("utf-8"))["binding"]["root"]
     except (OSError, ValueError, KeyError, TypeError):
@@ -98,12 +98,16 @@ def moved_result(root: Path) -> dict[str, Any]:
     here = str(root.resolve().parent)
     if not isinstance(bound, str) or bound == here:
         return {}
+    error = checked.get("error")
+    damage = [error.get("message")] if isinstance(error, dict) else \
+        [item for item in checked.get("errors", []) if "binding.root" not in item]
     return {"code": "kb_bound_elsewhere", "bound_root": bound,
             "next": f"This KB belongs to the folder {bound} but now lies in {here}. A KB stays bound to its exact "
                     "parent folder, so a moved or copied one is refused rather than adopted; its files are unchanged. "
                     "The owner must decide: use the KB at that path (move the folder back if it was moved), or set "
                     "this folder aside and create a new KB here. Fist KB has no command that rebinds a KB; an agent "
-                    "must not do it by editing core.json."}
+                    "must not do it by editing core.json."
+                    + (f" It also has another problem, which its old place does not solve: {damage[0]}" if damage else "")}
 
 
 def status(project: str | Path) -> dict[str, Any]:
@@ -120,7 +124,7 @@ def status(project: str | Path) -> dict[str, Any]:
             "project": str(base), "kb_root": str(root), "validation": checked,
             "memory_service_ready": checked.get("ok", False),
             "workflow_activation": "requires_operating_skill", **storage_scope(base, root),
-            **({} if checked.get("ok", False) else moved_result(root))}
+            **({} if checked.get("ok", False) else moved_result(root, checked))}
 
 
 # Runs in a child process: a GUI dialog stays off the MCP server's event loop and threads,
@@ -201,6 +205,7 @@ def configure(project: str | Path, mode: str, folder: str | None = None,
     if mode == "create":
         if (chosen / "core.json").exists() or root.exists():
             raise ValueError("A KB already exists here. Choose 'existing'; setup never overwrites it.")
+        kept = keep_copy(base, previous)
         protect_selected_store(base, root)
         initialize(chosen)
         created = True
@@ -212,29 +217,38 @@ def configure(project: str | Path, mode: str, folder: str | None = None,
     if not checked.get("ok", False):
         return {"ok": False, "ready": False, "created": created, "kb_root": str(root),
                 "validation": checked, "error": "Validation failed; the saved selection was not changed.",
-                **moved_result(root)}
+                **moved_result(root, checked)}
     if not created:
+        kept = keep_copy(base, previous)
         protect_selected_store(base, root)
-    selection = save_selection(base, previous, root)
+    selection = {**kept, **save_selection(base, previous, root)}
     return {"ok": True, "ready": True, "project": str(base), "kb_root": str(root.resolve()),
             "created": created, **selection, "migration_performed": False,
             "validation": checked, "memory_service_ready": True,
             "workflow_activation": "requires_operating_skill", **scope}
 
 
-def keep_copy(base: Path, config: Path) -> Path:
-    """Copy an unusable selection to the project's backup folder, the one the per-project installer also uses."""
+def keep_copy(base: Path, previous: Path | None) -> dict[str, str]:
+    """Copy a selection file that names no usable KB to the project's backup folder, the one the per-project installer
+    also uses. Called before setup creates a KB, so that a copy that fails leaves nothing half done."""
+    config = base / CONFIG_NAME
+    if previous is not None or not config.exists():
+        return {}
     folder = base / ".fist-kb" / "backup"
-    if folder.resolve() != folder:
-        raise ValueError("Refusing to write a backup through a linked .fist-kb folder.")
     copy = folder / uuid.uuid4().hex / CONFIG_NAME
-    copy.parent.mkdir(parents=True)
-    # The copy holds local paths. Without a per-project install nothing excludes this folder from Git, so it does.
-    ignore = folder / ".gitignore"
-    if not ignore.exists():
-        ignore.write_bytes(b"*\n")
-    copy.write_bytes(config.read_bytes())
-    return copy
+    try:
+        if folder.resolve() != folder:
+            raise OSError(".fist-kb is linked to another folder")
+        copy.parent.mkdir(parents=True)
+        # The copy holds local paths. Without a per-project install nothing excludes this folder from Git, so it does.
+        ignore = folder / ".gitignore"
+        if not ignore.exists():
+            ignore.write_bytes(b"*\n")
+        copy.write_bytes(config.read_bytes())
+    except OSError as error:
+        raise ValueError(f"The old {CONFIG_NAME} could not be kept as a copy in {folder}: {error}. Nothing was created or "
+                         f"selected. Move .fist-kb or {CONFIG_NAME} aside, then run setup again.") from error
+    return {"replaced_selection_copy": str(copy)}
 
 
 def save_selection(base: Path, previous: Path | None, root: Path) -> dict[str, Any]:
@@ -247,8 +261,6 @@ def save_selection(base: Path, previous: Path | None, root: Path) -> dict[str, A
     if previous != root:
         if config.is_symlink():
             raise ValueError("Refusing to replace a linked selection file.")
-        if previous is None and config.exists():
-            result["replaced_selection_copy"] = str(keep_copy(base, config))
         descriptor, name = tempfile.mkstemp(prefix=".fist-kb-", suffix=".tmp", dir=base)
         temporary = Path(name)
         try:
@@ -304,6 +316,7 @@ def migrate(base: Path, previous: Path | None, folder: str | None, *, replace: b
                         "with allow_separate_store=true only after the user accepts it."}
     if target.exists():
         raise ValueError(f"{target} already exists. Inspect it; setup never overwrites or deletes a folder.")
+    kept = keep_copy(base, previous)
     protect_selected_store(base, target)
     target.mkdir()
     command = [sys.executable, "-X", "utf8", "-B", "-P", "-m", "fist_kb", "--kb", str(target),
@@ -331,7 +344,7 @@ def migrate(base: Path, previous: Path | None, folder: str | None, *, replace: b
         return {"ok": False, "ready": False, "changed": False, "project": str(base), "old_kb_root": str(old),
                 "kb_root": str(target), "migration": result, "validation": checked,
                 "next": "The migrated KB did not validate; nothing was selected and the old KB is unchanged."}
-    selection = save_selection(base, previous, target.resolve())
+    selection = {**kept, **save_selection(base, previous, target.resolve())}
     return {"ok": True, "ready": True, "project": str(base), "kb_root": str(target.resolve()),
             "old_kb_root": str(old), "old_kb_changed": False, "created": True, "migration_performed": True,
             **selection, "migration": result, "validation": checked, "memory_service_ready": True,
