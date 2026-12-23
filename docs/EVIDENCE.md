@@ -35,7 +35,7 @@ Register it with one `kb_write` request; the tool hashes the file and allocates 
 
 The echo names the new source ID and its `sha256`. A file outside the evidence root is refused and nothing is written. A URL source uses `{"type": "url", "url": "https://example.org/spec"}` as its locator; registration does not fetch the page or verify its claims, and preparation accepts file sources only.
 
-Reads show the hash taken at registration. `fist-kb --kb D:/ExampleApp/KnowledgeBase admin validate --deep` re-hashes every current file source and reports `unchanged`, `changed`, `unavailable` and `prepared_changed`. Deep checks read all registered originals and preparations; their scope must be authorized too.
+Reads show the hash taken at registration. `fist-kb --kb D:/ExampleApp/KnowledgeBase admin validate --deep` re-hashes every current file source and reports `unchanged`, `changed`, `unavailable` and `prepared_changed`. An original that is gone (`unavailable`) does not fail validation, but it adds an entry to `warnings`: its content can no longer be checked. `prepared_by_older_version` is information, not a failure (see below). Deep checks read all registered originals and preparations; their scope must be authorized too.
 
 ## Prepare and retrieve registered evidence
 
@@ -47,7 +47,13 @@ fist-kb --kb D:/ExampleApp/KnowledgeBase read '{"query": "startup"}'
 
 **`prepare SRC-0001` writes immediately**: it creates a derived representation under `KnowledgeBase/prepared` and publishes the catalog and core as one revision. It is not a dry run. Use it only within authorized preparation scope. It checks the original against its registered hash before and after parsing and refuses a changed original. Inspect its returned coverage, revision and outcome; the new revision is your own write.
 
-Preparation statically parses supported text/code, HTML, DOCX, PDF, CSV and ODS formats without executing their contents. PDF extraction requires the optional `pdf` dependency. Coverage is format-dependent; images, OCR, tables and formulas may be omitted or transformed. A `prepared` or `partial` status never proves full semantic coverage. An existing valid preparation is kept unless `--upgrade` is explicitly supplied for an authorized replacement.
+Preparation statically parses supported text/code, HTML, DOCX, PDF, CSV and ODS formats without executing their contents. PDF extraction requires the optional `pdf` dependency. Coverage is format-dependent; images, OCR, tables and formulas may be omitted or transformed. A `prepared` or `partial` status never proves full semantic coverage. A DOCX that contains pictures, drawings or embedded objects is `partial`, and its coverage gives their number. Code and plain text keep their indentation and spacing; other formats keep only the flowing text. DOCX and ODS files whose XML declares a document type are refused.
+
+Text files are read as UTF-8 or UTF-16 when their bytes show it. Otherwise preparation assumes this computer's own Windows code page (cp1250 on a Croatian PC, for example), or cp1252, and says so as `encoding_basis` in the coverage; an encoding declared inside the file, as in HTML, is not used. If such text shows wrong letters, save the original as UTF-8 and register the new version.
+
+Preparation replaces e-mail and IP addresses, UUIDs, long hexadecimal values and values assigned to names such as `password`, `DB_PASSWORD` or `"token"` with markers, also in headings and column names, and counts them. This catches common patterns, not every secret, and leaves the original as it is.
+
+An existing valid preparation is kept unless `--upgrade` is explicitly supplied for an authorized replacement. Newer versions of Fist KB redact and read more accurately, but do not touch text that was prepared earlier. The answer of `prepare` for a source it kept, and `admin validate --deep`, name such sources as `prepared_by_older_version`; replace them with `prepare SRC-0001 --upgrade --actor "Example maintainer"`. A historical version (see below) cannot be prepared again, so its prepared text stays as it was.
 
 Search includes prepared chunks as `evidence` parts with a `locator` and `snippet`, as long as the prepared file still matches its recorded hash. Changed or missing preparations are skipped and reported by deep validation; do not treat an empty result as proof of absence.
 

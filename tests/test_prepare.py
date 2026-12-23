@@ -1,0 +1,332 @@
+"""Evidence preparation: what is redacted, decoded, kept, counted and refused, and what the result claims about it.
+
+Parsers run in this process on synthetic files; behaviour that depends on a KB runs through the public CLI on a
+disposable one, like tests/test_engine.py. No test depends on this computer's code page.
+"""
+
+from __future__ import annotations
+
+import collections
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_engine import KB, temporary_parent  # noqa: E402
+
+# The engine binds its KB folder on import. The parsers used here never touch it, so this one does not exist.
+with patch.dict(os.environ, {"FIST_KB_ROOT": str(temporary_parent() / "no-such-kb" / "KnowledgeBase")}):
+    from fist_kb._engine import prepare
+
+W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+UUIDS = ("01890a5d-ac96-774b-bcce-b302099a8057", "00000000-0000-0000-0000-000000000000",
+         "123E4567-E89B-12D3-C456-426614174000")
+
+
+def paragraph(text: str, style: str = "", extra: str = "") -> str:
+    style = f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>' if style else ""
+    return f"<w:p>{style}<w:r><w:t>{text}</w:t>{extra}</w:r></w:p>"
+
+
+def docx(path: Path, body: str, **parts: str) -> Path:
+    """A minimal DOCX; other parts by name, such as header1 or media (stored as given)."""
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("word/document.xml", f'<w:document xmlns:w="{W}" xmlns:mc="{MC}"><w:body>{body}</w:body></w:document>')
+        for name, content in parts.items():
+            archive.writestr("word/media/image1.png" if name == "media" else f"word/{name}.xml", content)
+    return path
+
+
+def ods(path: Path, rows: str) -> Path:
+    names = " ".join(f'xmlns:{key}="urn:oasis:names:tc:opendocument:xmlns:{key}:1.0"' for key in ("office", "table", "text"))
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("content.xml", f'<office:document-content {names}><office:body><office:spreadsheet>'
+                                        f'<table:table table:name="Stock">{rows}</table:table>'
+                                        "</office:spreadsheet></office:body></office:document-content>")
+    return path
+
+
+def ods_row(*cells: str, repeat: object = 1, formula: str = "") -> str:
+    formula = f' table:formula="{formula}"' if formula else ""
+    return (f'<table:table-row table:number-rows-repeated="{repeat}">'
+            + "".join(f"<table:table-cell{formula}><text:p>{cell}</text:p></table:table-cell>" for cell in cells)
+            + "</table:table-row>")
+
+
+class ParserTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="fist-kb-prepare-", dir=temporary_parent())
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+
+    def parse(self, path: Path, data: bytes | None = None) -> tuple[list[dict], dict, collections.Counter]:
+        if data is not None:
+            path.write_bytes(data)
+        counts: collections.Counter[str] = collections.Counter()
+        rows, coverage = prepare.parser_for(path)[1](path, counts)
+        return rows, coverage, counts
+
+    def redact(self, text: str) -> str:
+        return prepare.redact_text(text, collections.Counter())
+
+
+class RedactionTest(ParserTest):
+    def test_labels_are_redacted_and_counted_once(self):
+        body = (paragraph("Contact ana@example.org", "Heading1") + paragraph("Call her first.")
+                + f"<w:tbl><w:tr><w:tc>{paragraph('Phone')}</w:tc></w:tr></w:tbl>")
+        rows, _, counts = self.parse(docx(self.folder / "note.docx", body))
+        self.assertNotIn("ana@", json.dumps(rows))
+        self.assertEqual([row.get("heading") or row["data"]["heading"] for row in rows], ["Contact [REDACTED_EMAIL]"] * 2)
+        self.assertEqual(counts, {"email": 1})
+        # The original name decides whether a column is sensitive: this one no longer looks so once it is redacted.
+        header = "x_id_1@example.org"
+        tables = [self.parse(self.folder / "stock.csv", f"{header};amount\n7;1\n8;2\n".encode()),
+                  self.parse(ods(self.folder / "stock.ods", ods_row(header, "amount") + ods_row("7", "1") + ods_row("8", "2")))]
+        for rows, _, counts in tables:
+            table = rows[0]["data"]
+            self.assertEqual(table["headers"], ["[REDACTED_EMAIL]", "amount"])
+            self.assertEqual([column["name"] for column in table["columns"]], table["headers"])
+            self.assertEqual([column["sensitive_name"] for column in table["columns"]], [True, False])
+            self.assertNotIn("numeric_summary", table["columns"][0])
+            self.assertEqual(counts, {"email": 1})
+
+    def test_values_found_and_left_alone(self):
+        secret = "[REDACTED_CREDENTIAL]"
+        for text, expected in {
+            "restart 10.0.0.12. now": "restart [REDACTED_IP]. now",
+            "restart 10.0.0.12.": "restart [REDACTED_IP].",
+            "db_password=hunter22": f"db_password={secret}",
+            "AWS_SECRET_ACCESS_KEY=abcd/efgh": f"AWS_SECRET_ACCESS_KEY={secret}",
+            "SECRET_KEY = 'abcdefgh'": f"SECRET_KEY = {secret}",
+            "user_token: abcdefgh": f"user_token: {secret}",
+            '{"password": "hunter22"}': f'{{"password": {secret}}}',
+            "config['db_password'] = 'hunter22'": f"config['db_password'] = {secret}",
+            **{f"run {value} ended": "run [REDACTED_UUID] ended" for value in UUIDS},
+            f"user_{UUIDS[0]}.log": "user_[REDACTED_UUID].log",
+            f"from {'x' * 80}@example.org to a.b+c@example.org": "from [REDACTED_EMAIL] to [REDACTED_EMAIL]",
+        }.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.redact(text), expected)
+        for text in ("1.2.3.4.5", "10.0.0.12.example", "01890a5d-ac96-774-bcc-b302099a8057",
+                     "The password must be changed; a token is required.", "He asked for the \"secret\", then left.",
+                     "max_tokens: 100000", "tokenizer = whitespace", "[token]: see the glossary", "passwordless: enabled"):
+            with self.subTest(text=text):
+                self.assertEqual(self.redact(text), text)
+
+    def test_hostile_text_takes_linear_time(self):
+        size = 200_000
+        started = time.perf_counter()
+        for text in ("password " * (size // 9), "db_" * (size // 3) + "password", "password" + " " * size,
+                     "password=" + " " * size, "\"password\"" + " " * size + "x", "password=\"" * (size // 10),
+                     "%20" * 20_000):  # the last, as in a long data URI, took quadratic time in the e-mail pattern
+            self.redact(text)
+        self.assertLess(time.perf_counter() - started, 5)
+
+
+class TextTest(ParserTest):
+    CROATIAN = "Žuti šešir čeka đaka u ćošku, piši na ana@example.org "
+
+    def text(self, data: bytes, page: str = "cp1250") -> tuple[str, dict]:
+        with patch("locale.getencoding", return_value=page):
+            rows, coverage, _ = self.parse(self.folder / "note.txt", data)
+        return "\n".join(row["text"] for row in rows).strip(), coverage
+
+    def test_single_byte_text_uses_this_computers_code_page_and_says_so(self):
+        data = self.CROATIAN.encode("cp1250")
+        self.assertEqual(len(data) % 2, 0, "an even length used to be read as UTF-16")
+        expected = self.CROATIAN.replace("ana@example.org ", "[REDACTED_EMAIL]")
+        text, coverage = self.text(data)
+        self.assertEqual((text, coverage["encoding"]), (expected, "cp1250"))
+        self.assertIn("assumed", coverage["encoding_basis"])
+        self.assertNotIn("imperfect", json.dumps(coverage), "nothing was lost, so the result is not partial")
+        for page in ("utf-8", "cp932"):  # not a single-byte cp125x page
+            text, coverage = self.text("café ".encode("cp1252"), page)
+            self.assertEqual((text, coverage["encoding"]), ("café", "cp1252"))
+        text, coverage = self.text(b"\xe8ekaj\x81 me", "cp1250")  # 0x81 is undefined in both
+        self.assertEqual((text, coverage["encoding"]), ("čekaj\ufffd me", "cp1250"))
+        self.assertIn("imperfect, undefined bytes replaced: 1", coverage["encoding_basis"])
+
+    def test_unicode_text_is_recognized_not_assumed(self):
+        expected = self.CROATIAN.replace("ana@example.org ", "[REDACTED_EMAIL]")
+        for data, encoding in ((self.CROATIAN.encode("utf-8"), "utf-8-sig"), (self.CROATIAN.encode("utf-8-sig"), "utf-8-sig"),
+                               (self.CROATIAN.encode("utf-16"), "utf-16"), (self.CROATIAN.encode("utf-16-le"), "utf-16-le"),
+                               (self.CROATIAN.encode("utf-16-be"), "utf-16-be")):
+            text, coverage = self.text(data)
+            self.assertEqual((text, coverage["encoding"]), (expected, encoding))
+            self.assertNotIn("encoding_basis", coverage)
+        with self.assertRaisesRegex(prepare.PrepareError, "UTF-16 text is damaged"):
+            self.text(self.CROATIAN.encode("utf-16") + b"\n")
+
+    def test_code_and_text_keep_their_layout(self):
+        code = "def total(rows):\n    if rows:\n\treturn  sum(rows)   # two  spaces\n\n" + \
+            "".join(f"        value_{n} = {{'a':  {n}}}\n" for n in range(120)) + \
+            "    long = '" + "x" * 5000 + "'\n    words = '" + "ab  cd " * 700 + "'\n    bell = '\x07'"
+        expected = code.replace("\x07", " ")
+        for name in ("sample.py", "sample.yaml", "sample.md"):
+            with self.subTest(name=name):
+                rows, _, _ = self.parse(self.folder / name, code.encode())
+                blocks: dict[str, str] = {}
+                for row in rows:
+                    if "text" in row:
+                        self.assertLessEqual(len(row["text"]), prepare.HARD_CHARS)
+                        lines = row["locator"].split("/")[0]
+                        blocks[lines] = blocks.get(lines, "") + row["text"]
+                self.assertEqual("\n".join(blocks.values()), expected)
+        rows, _, _ = self.parse(self.folder / "lines.txt", ("indented  line\n" * 60 + "    " + "y" * 1000).encode())
+        self.assertTrue(rows[0]["text"].endswith("line\n"), "a chunk ends after a line where possible")
+
+
+class ArchiveTest(ParserTest):
+    def test_repeated_ods_rows_weigh_as_if_written_out(self):
+        def table(name: str, repeated: bool) -> tuple[dict, dict, collections.Counter]:
+            rows = ""
+            for cells, count, formula in ((("10", "note"), 3, ""), (("2.5", "ana@example.org"), 4, "of:=1"), (("", "x"), 5, "")):
+                rows += ods_row(*cells, repeat=count, formula=formula) if repeated \
+                    else ods_row(*cells, formula=formula) * count
+            result, coverage, counts = self.parse(ods(self.folder / name, rows))
+            return result[0]["data"], coverage["logical_rows"], counts
+
+        repeated = table("repeated.ods", True)
+        self.assertEqual(repeated, table("written.ods", False))
+        data = repeated[0]
+        self.assertEqual(data["headers"], ["10", "note"], "the first of the repeated header rows")
+        self.assertEqual((data["material_data_rows"], data["formula_cell_count"]), (11, 8))
+        amount = data["columns"][0]
+        self.assertEqual((amount["nonempty"], amount["missing"], amount["numeric_count"]), (6, 5, 6))
+        self.assertEqual(amount["numeric_summary"], {"min": 2.5, "max": 10.0, "sum": 30.0, "mean": 5.0})
+        self.assertEqual(repeated[2], {"email": 4})
+        # Weighed, never expanded: ten million equal rows are as quick as one.
+        rows, _, _ = self.parse(ods(self.folder / "many.ods", ods_row("n") + ods_row("2", repeat=10_000_000)))
+        self.assertEqual(rows[0]["data"]["columns"][0]["numeric_summary"]["sum"], 20_000_000)
+
+    def test_document_type_declarations_are_refused_by_the_parser(self):
+        doctype = '<!DOCTYPE a [<!ENTITY e "expanded">]>'
+        for payload in (f"<!--{'x' * 5000}-->{doctype}<a>&e;</a>".encode(), f"{doctype}<a>&e;</a>".encode("utf-16"),
+                        f"<?xml version='1.0'?>{doctype}<a>&e;</a>".encode(), b"<!DOCTYPE a SYSTEM 'x.dtd'><a/>"):
+            with self.subTest(payload=payload[:20]), self.assertRaisesRegex(prepare.PrepareError, "DTD"):
+                prepare.parse_xml(payload, "part.xml")
+        element = prepare.parse_xml(b"<!-- <!DOCTYPE a> --><a><![CDATA[<!DOCTYPE a [<!ENTITY e 'x'>]>]]></a>", "part.xml")
+        self.assertEqual(element.text, "<!DOCTYPE a [<!ENTITY e 'x'>]>")
+        for payload in (b"", b"<!-- open", b"<a><b></a>", b"<?xml version='1.0' encoding='utf-7'?><a/>"):
+            with self.assertRaisesRegex(prepare.PrepareError, "malformed XML"):
+                prepare.parse_xml(payload, "part.xml")
+
+    def test_docx_pictures_are_counted_and_not_called_read(self):
+        drawing = "<w:drawing/>"
+        both = f"<mc:AlternateContent><mc:Choice>{drawing}</mc:Choice><mc:Fallback><w:pict/></mc:Fallback></mc:AlternateContent>"
+        body = (paragraph("One", extra=both) + paragraph("Two", extra="<w:object/>")
+                + f"<w:tbl><w:tr><w:tc>{paragraph('Three', extra=drawing)}</w:tc></w:tr></w:tbl>")
+        header = f'<w:hdr xmlns:w="{W}">{paragraph("Logo", extra="<w:pict/>")}</w:hdr>'
+        _, coverage, _ = self.parse(docx(self.folder / "pictures.docx", body, header1=header, media="png"))
+        self.assertIn("not rendered or inspected: 4;", coverage["visuals"])
+        _, coverage, _ = self.parse(docx(self.folder / "bullet.docx", paragraph("Text"), media="png"))
+        self.assertIn("not rendered or inspected: 1;", coverage["visuals"])
+
+
+class PreparationResultTest(unittest.TestCase):
+    """What a preparation reports, through the public CLI on a disposable KB."""
+
+    # Prepare as an older version did: its number, and the level it gave every DOCX.
+    OLDER = ("import json, sys\nfrom fist_kb._engine import prepare\nprepare.PREPARER_VERSION = 3\n"
+             "prepare.effective_preparation_level = lambda *_: 'complete_relevant_extraction'\n"
+             "print(json.dumps(prepare.prepare(sys.argv[1:], 'test')))")
+
+    def register(self, kb: KB, *paths: Path) -> None:
+        result = kb.write({"changes": [{"source": {"locator": {"type": "file", "path": str(path)}}} for path in paths]})
+        self.assertEqual(result["outcome"], "committed", result)
+
+    def prepare(self, kb: KB, *args: str) -> dict:
+        return kb.cli("prepare", "prepare", *args, "--actor", "test", "--compact")
+
+    def preparation(self, kb: KB, number: int) -> dict:
+        return json.loads((kb.kb / "sources.json").read_text(encoding="utf-8"))["sources"][number - 1]["preparation"]
+
+    def test_docx_with_pictures_is_partial_and_not_complete(self):
+        kb = KB(self)
+        self.register(kb, docx(kb.root / "plain.docx", paragraph("Only words.")),
+                      docx(kb.root / "pictures.docx", paragraph("See the picture.", extra="<w:drawing/>")))
+        self.assertEqual(self.prepare(kb, "SRC-0001", "SRC-0002")["outcome"], "committed")
+        plain, pictures = self.preparation(kb, 1), self.preparation(kb, 2)
+        self.assertEqual((plain["status"], plain["level"]), ("prepared", "complete_relevant_extraction"))
+        self.assertEqual(plain["coverage"]["visuals"], "inventory and embedded alternative text only; no rendering or OCR")
+        self.assertEqual((pictures["status"], pictures["level"]), ("partial", "searchable_text"))
+
+    def test_older_preparations_are_reported_until_upgraded(self):
+        kb = KB(self)
+        self.register(kb, docx(kb.root / "plain.docx", paragraph("Only words.")),
+                      docx(kb.root / "pictures.docx", paragraph("See the picture.", extra="<w:drawing/>")))
+        self.assertEqual(self.prepare(kb, "SRC-0001")["outcome"], "committed")
+        self.assertEqual(kb.engine_script(self.OLDER, "SRC-0002")["outcome"], "committed")
+        kept = self.prepare(kb, "SRC-0001", "SRC-0002")
+        self.assertEqual((kept["status"], kept["already_prepared"]), ("NO-OP", ["SRC-0001", "SRC-0002"]))
+        self.assertEqual(kept["prepared_by_older_version"], ["SRC-0002"])
+        self.assertIn("--upgrade", kept["hint"])
+        deep = kb.cli("admin", "validate", "--deep")
+        self.assertEqual((deep["ok"], deep["sources"]["prepared_by_older_version"]), (True, ["SRC-0002"]))
+
+        self.assertEqual(self.prepare(kb, "SRC-0002", "--upgrade")["outcome"], "committed")
+        prep = self.preparation(kb, 2)
+        self.assertEqual((prep["status"], prep["level"], prep["version"]), ("partial", "searchable_text", 2))
+        self.assertNotIn("prepared_by_older_version", self.prepare(kb, "SRC-0001", "SRC-0002"))
+        self.assertEqual(kb.cli("admin", "validate", "--deep")["sources"]["prepared_by_older_version"], [])
+
+    def test_missing_original_is_a_warning(self):
+        kb = KB(self)
+        note = kb.root / "note.txt"
+        note.write_text("A note.\n", encoding="utf-8")
+        self.register(kb, note)
+        self.assertEqual(kb.cli("admin", "validate", "--deep")["warnings"], [])
+        note.unlink()
+        deep = kb.cli("admin", "validate", "--deep")
+        self.assertEqual((deep["ok"], deep["sources"]["unavailable"], deep["warning_count"]), (True, ["SRC-0001"], 1))
+        self.assertIn("SRC-0001", deep["warnings"][0])
+
+    def test_damaged_input_gives_one_clear_result(self):
+        kb = KB(self)
+        damaged = docx(kb.root / "damaged.docx", paragraph("Words " * 50))
+        data = bytearray(damaged.read_bytes())
+        data[60:80] = bytes(20)  # inside the compressed document part
+        damaged.write_bytes(data)
+        unsupported = docx(kb.root / "unsupported.docx", paragraph("Words"))
+        data = bytearray(unsupported.read_bytes())
+        for signature, offset in ((b"PK\x03\x04", 8), (b"PK\x01\x02", 10)):
+            data[data.index(signature) + offset] = 97  # a compression method no Python supports
+        unsupported.write_bytes(data)
+        repeated = ods(kb.root / "repeated.ods", ods_row("a") + ods_row("1", repeat="many"))
+        self.register(kb, damaged, unsupported, repeated)
+        before = kb.state_bytes()
+        for source_id, words in {"SRC-0001": "word/document.xml", "SRC-0002": "unsupported compression",
+                                 "SRC-0003": "not a whole number"}.items():
+            result = self.prepare(kb, source_id)
+            self.assertEqual((result["outcome"], result["error"]["code"]), ("not_written", "prepare_failed"), result)
+            self.assertIn(source_id, result["error"]["message"])
+            self.assertIn(words, result["error"]["message"])
+        self.assertEqual(kb.state_bytes(), before)
+
+    def test_unforeseen_errors_still_give_one_honest_result(self):
+        kb = KB(self)
+        note = kb.root / "note.txt"
+        note.write_text("A note.\n", encoding="utf-8")
+        self.register(kb, note)
+        script = ("import sys\nfrom fist_kb._engine import prepare\ndef fail(*_): raise KeyError('surprise')\n"
+                  "setattr(prepare if sys.argv[1] != 'commit' else prepare.store, sys.argv.pop(1), fail)\n"
+                  "assert prepare.main() == 1")
+        for target, args in {"inspect_path": ["inspect", str(note)], "verify_one": ["verify", "SRC-0001"],
+                             "make_prepared": ["prepare", "SRC-0001", "--actor", "test"],
+                             "commit": ["prepare", "SRC-0001", "--actor", "test"]}.items():
+            result = kb.engine_script(script, target, *args)
+            self.assertEqual((result["ok"], result["error"]["code"]), (False, "prepare_failed"))
+            self.assertIn("KeyError", result["error"]["message"])
+            # The commit fails after the prepared file was published: only then may something have been written.
+            self.assertEqual(result.get("outcome"), {"make_prepared": "not_written", "commit": "uncertain"}.get(target))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

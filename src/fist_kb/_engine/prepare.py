@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import codecs
 import collections
 import csv
 import datetime as dt
@@ -18,17 +19,19 @@ import hashlib
 import html.parser
 import io
 import json
+import locale
 import logging
 import math
 import os
 import re
-import statistics
 import sys
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 from xml.etree import ElementTree as ET
+from xml.parsers import expat
 
 
 from . import kb_store as store  # v08 state, validation and commit protocol; configured root.
@@ -38,7 +41,7 @@ KB_ROOT = store.KB_ROOT
 EXPERIMENT_ROOT = store.BINDING_ROOT
 PREPARED_ROOT = KB_ROOT / "prepared"
 
-PREPARER_VERSION = 3
+PREPARER_VERSION = store.PREPARER_VERSION
 MAX_ARCHIVE_ENTRIES = 20_000
 MAX_MEMBER_SIZE = 128 * 1024 * 1024
 MAX_ARCHIVE_UNCOMPRESSED = 768 * 1024 * 1024
@@ -51,15 +54,20 @@ MAX_FRAGMENT_TOKENS = 2_500
 MAX_TEXT_FILE_BYTES = 32 * 1024 * 1024
 MAX_ODS_ROW_CELLS = 100_000
 MAX_ODS_MATERIAL_CELLS = 1_000_000
+# What zipfile raises for a damaged container or member, or for a compression method it does not support.
+ARCHIVE_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, ValueError)
 
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
-EMAIL_RE = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
-IPV4_RE = re.compile(r"(?<![\w.])(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?![\w.])")
-UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5]?[0-9a-f]{3}-[89ab]?[0-9a-f]{3}-[0-9a-f]{12}\b", re.I)
+# A mailbox name has at most 64 characters. Unless it is one word, it must be bounded: a long dotted or %-encoded run
+# would take quadratic time.
+EMAIL_RE = re.compile(r"\b(?:\w+|[A-Z0-9._%+-]{1,64})@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
+IPV4_RE = re.compile(r"(?<![\w.])(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?!\.?\w)")
+UUID_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?![0-9A-Za-z])", re.I)
 LONG_SECRET_RE = re.compile(r"(?<![0-9A-Za-z])[0-9A-Fa-f]{40,}(?![0-9A-Za-z])")
+# A key may follow a prefix joined by "_" (DB_PASSWORD) and may be quoted: "password": or config['password'] =.
 ASSIGN_SECRET_RE = re.compile(
-    r"(?i)\b(password|passwd|pwd|api[_-]?key|access[_-]?key|secret|token|session[_-]?id)\b"
-    r"(\s*[:=]\s*)([\"']?)([^\s,;\"']{6,})([\"']?)"
+    r"(?i)(?<![^\W_])(password|passwd|pwd|api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|token|session[_-]?id)\b"
+    r"((?:[\"']\]?)?\s*[:=]\s*)([\"']?)([^\s,;\"']{6,})([\"']?)"
 )
 URL_QUERY_RE = re.compile(r"([?&](?:token|key|secret|password|session)\s*=)[^&#\s]+", re.I)
 SENSITIVE_COLUMN_RE = re.compile(
@@ -70,6 +78,16 @@ SENSITIVE_COLUMN_RE = re.compile(
 
 class PrepareError(RuntimeError):
     pass
+
+
+def describe(exc: BaseException) -> str:
+    """The message of an expected failure; an unforeseen one also names its type."""
+    return str(exc) if isinstance(exc, (PrepareError, OSError)) else f"{type(exc).__name__}: {exc}".rstrip(": ")
+
+
+def failure(exc: Exception) -> dict[str, Any]:
+    """The error payload of any failure, so that none escapes as a traceback instead of one JSON result."""
+    return exc.payload() if isinstance(exc, store.KBError) else {"code": "prepare_failed", "message": describe(exc)}
 
 
 def utc_now() -> str:
@@ -115,6 +133,7 @@ def redact_text(value: str, counts: collections.Counter[str]) -> str:
 
 
 def bounded_text(value: str) -> list[str]:
+    """Flowing text: its spacing carries no meaning, so it is collapsed and chunks end at a space."""
     value = clean_text(value)
     if not value:
         return []
@@ -128,6 +147,27 @@ def bounded_text(value: str) -> list[str]:
         remaining = remaining[split:].strip()
     if remaining:
         chunks.append(remaining)
+    return chunks
+
+
+def bounded_lines(value: str) -> list[str]:
+    """Code and plain text: indentation and spacing carry meaning, so chunks keep every character (a control
+    character becomes a space) and end after a line, else after a space. Joined together they give the text back."""
+    value = CONTROL_CHAR_RE.sub(" ", value)
+    if not value.strip():
+        return []
+    chunks: list[str] = []
+    start = 0
+    while len(value) - start > HARD_CHARS:
+        end = limit = start + TARGET_CHARS
+        for mark in ("\n", " "):
+            cut = value.rfind(mark, start, limit) + 1
+            if cut >= start + TARGET_CHARS // 2:
+                end = cut
+                break
+        chunks.append(value[start:end])
+        start = end
+    chunks.append(value[start:])
     return chunks
 
 
@@ -165,24 +205,46 @@ def archive_preflight(path: Path) -> dict[str, Any]:
                 "uncompressed_bytes": total,
                 "compressed_bytes": path.stat().st_size,
             }
-    except zipfile.BadZipFile as exc:
-        raise PrepareError(f"invalid ZIP container: {path}") from exc
+    except ARCHIVE_ERRORS as exc:
+        raise PrepareError(f"invalid ZIP container: {path}: {describe(exc)}") from exc
 
 
 def safe_xml_bytes(archive: zipfile.ZipFile, name: str) -> bytes:
     try:
-        payload = archive.read(name)
+        return archive.read(name)
     except KeyError as exc:
         raise PrepareError(f"required XML member is missing: {name}") from exc
-    upper = payload[:4096].upper()
-    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
-        raise PrepareError(f"DTD/entity declarations are unsupported in {name}")
-    return payload
+    except ARCHIVE_ERRORS as exc:
+        raise PrepareError(f"archive member {name!r} is damaged or uses unsupported compression: {describe(exc)}") from exc
+
+
+def refuse_doctype(payload: bytes, label: str) -> None:
+    """Refuse a document type declaration, the only place that can define entities, before the real parse.
+
+    The XML parser itself finds it, so encodings, comments and CDATA cannot hide or imitate one. It can only stand
+    before the first element, where this stops. Expat finishes a block it was given even after the declaration was
+    reported, so blocks are small enough that entities defined and used within one cannot expand to anything large.
+    """
+    seen: list[str] = []
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = lambda *_: seen.append("doctype")
+    parser.StartElementHandler = lambda *_: seen.append("element")
+    try:
+        for start in range(0, len(payload), 256):
+            parser.Parse(payload[start:start + 256], False)
+            if seen:
+                break
+        else:
+            parser.Parse(b"", True)
+    except (expat.ExpatError, LookupError, ValueError) as exc:  # the last two: an unknown or unsupported encoding
+        if not seen:
+            raise PrepareError(f"malformed XML in {label}: {exc}") from exc
+    if seen[:1] == ["doctype"]:
+        raise PrepareError(f"DTD/entity declarations are unsupported in {label}")
 
 
 def parse_xml(payload: bytes, label: str) -> ET.Element:
-    if b"<!DOCTYPE" in payload[:4096].upper() or b"<!ENTITY" in payload[:4096].upper():
-        raise PrepareError(f"DTD/entity declarations are unsupported in {label}")
+    refuse_doctype(payload, label)
     try:
         return ET.fromstring(payload)
     except ET.ParseError as exc:
@@ -243,6 +305,7 @@ W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 
 
 def word_text(element: ET.Element) -> str:
@@ -267,6 +330,18 @@ def word_paragraph_style(element: ET.Element) -> str | None:
     return style.attrib.get(qname(W_NS, "val"))
 
 
+def count_visuals(part: ET.Element) -> int:
+    """Pictures, drawings and embedded objects of one part. An older-format fallback copy of one is not another."""
+    count = 0
+    pending = [part]
+    while pending:
+        element = pending.pop()
+        if element.tag != qname(MC_NS, "Fallback"):
+            count += element.tag in {qname(W_NS, "drawing"), qname(W_NS, "pict"), qname(W_NS, "object")}
+            pending.extend(element)
+    return count
+
+
 def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     archive_info = archive_preflight(path)
     rows: list[dict[str, Any]] = []
@@ -281,6 +356,7 @@ def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list
         names = {info.filename for info in archive.infolist()}
         root = parse_xml(safe_xml_bytes(archive, "word/document.xml"), "word/document.xml")
         body = root.find(qname(W_NS, "body"))
+        visuals = count_visuals(root)
         paragraph_index = 0
         table_index = 0
         pending_paragraphs: list[tuple[int, str, str | None]] = []
@@ -292,7 +368,8 @@ def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list
                     text = word_text(child)
                     style = word_paragraph_style(child)
                     if style and "heading" in style.casefold() and text:
-                        current_heading = text
+                        # A label repeated on later rows: redacted, but counted only as the body text it also is.
+                        current_heading = redact_text(text, collections.Counter())
                     pending_paragraphs.append((paragraph_index, text, current_heading))
                     for drawing_index, docpr in enumerate(child.iter(qname(WP_NS, "docPr")), 1):
                         alt = docpr.attrib.get("descr") or docpr.attrib.get("title")
@@ -333,6 +410,7 @@ def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list
         ):
             for name in sorted(item for item in names if item.startswith(prefix) and item.endswith(".xml")):
                 part = parse_xml(safe_xml_bytes(archive, name), name)
+                visuals += count_visuals(part)
                 values: list[tuple[int, str, str | None]] = []
                 for index, paragraph in enumerate(part.iter(qname(W_NS, "p")), 1):
                     values.append((index, word_text(paragraph), None))
@@ -351,6 +429,12 @@ def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list
                     },
                 }
             )
+        # Media that none of these parts shows (a picture bullet, for example) is still content that was not read.
+        embedded = [name for name in names if name.startswith("word/embeddings/") and not name.endswith("/")]
+        visuals = visuals or len(media) + len(embedded)
+        if visuals:
+            coverage["visuals"] = (f"pictures, drawings or embedded objects not rendered or inspected: {visuals}; "
+                                   "inventory and embedded alternative text only")
 
         external: list[dict[str, str]] = []
         for name in sorted(item for item in names if item.endswith(".rels")):
@@ -510,17 +594,51 @@ class StaticHTMLCollector(html.parser.HTMLParser):
         self.current.append(data)
 
 
-def decode_text_file(path: Path) -> tuple[str, str]:
+def legacy_code_page() -> str:
+    """This computer's own Windows code page when it is a single-byte cp125x one, else cp1252. Unlike most locale
+    functions, getencoding() reports the real one even under -X utf8."""
+    page = locale.getencoding().casefold()
+    return page if re.fullmatch(r"cp125\d", page) else "cp1252"
+
+
+def utf16_without_mark(payload: bytes) -> str | None:
+    """UTF-16 without a byte-order mark needs strong evidence, because almost any bytes decode as UTF-16: at least
+    half of the code units have a zero high byte, as in Latin text, and practically none has a zero low byte."""
+    even, odd = payload[0::2].count(0), payload[1::2].count(0)
+    for encoding, high, low in (("utf-16-le", odd, even), ("utf-16-be", even, odd)):
+        if high and high * 4 >= len(payload) and low * 50 <= high:
+            return encoding
+    return None
+
+
+def decode_text_file(path: Path) -> tuple[str, dict[str, str]]:
+    """The text, and the coverage entries that say how it was decoded. Bytes that are not Unicode text do not name
+    their code page, so that one is assumed, and the coverage says so."""
     size = path.stat().st_size
     if size > MAX_TEXT_FILE_BYTES:
         raise PrepareError(f"text file exceeds {MAX_TEXT_FILE_BYTES} byte safety ceiling")
     payload = path.read_bytes()
-    for encoding in ("utf-8-sig", "utf-16", "cp1252"):
+    marked = payload.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    wide = "utf-16" if marked else utf16_without_mark(payload)
+    if wide:
         try:
-            return payload.decode(encoding), encoding
+            return payload.decode(wide), {"encoding": wide}
+        except UnicodeDecodeError as exc:
+            raise PrepareError(f"UTF-16 text is damaged or mixed with another encoding: {path.name}") from exc
+    try:
+        return payload.decode("utf-8-sig"), {"encoding": "utf-8-sig"}
+    except UnicodeDecodeError:
+        pass
+    basis = "assumed; the file has no byte-order mark and is not valid UTF-8"
+    page = legacy_code_page()
+    for encoding in dict.fromkeys((page, "cp1252")):
+        try:
+            return payload.decode(encoding), {"encoding": encoding, "encoding_basis": basis}
         except UnicodeDecodeError:
             continue
-    raise PrepareError(f"unsupported text encoding: {path.name}")
+    text = payload.decode(page, errors="replace")
+    replaced = text.count("\ufffd")
+    return text, {"encoding": page, "encoding_basis": f"{basis}; imperfect, undefined bytes replaced: {replaced}"}
 
 
 def prepare_html(path: Path, redactions: collections.Counter[str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -560,7 +678,7 @@ def prepare_html(path: Path, redactions: collections.Counter[str]) -> tuple[list
             }
         )
     return rows, {
-        "encoding": encoding,
+        **encoding,
         "visible_and_inline_code_blocks": len(collector.blocks),
         "references": len(collector.references),
         "scripts": "script/style/template/noscript/head content omitted; no execution or fetching",
@@ -605,46 +723,58 @@ def numeric(value: str) -> float | None:
 
 def summarize_table_rows(
     headers: list[str],
-    rows: Iterable[list[str]],
+    rows: Iterable[tuple[list[str], int]],
     redactions: collections.Counter[str],
 ) -> tuple[dict[str, Any], int]:
+    """Aggregate (row, repetition) pairs. A repeated row weighs as if it were written out, but is never expanded."""
     column_count = len(headers)
     missing = [0] * column_count
-    numeric_values: list[list[float]] = [[] for _ in range(column_count)]
     nonempty = [0] * column_count
+    numeric_count = [0] * column_count
+    products: list[list[float]] = [[] for _ in range(column_count)]
+    lowest = [math.inf] * column_count
+    highest = [-math.inf] * column_count
     row_count = 0
-    for row in rows:
-        row_count += 1
+    for row, repeat in rows:
+        row_count += repeat
+        found: collections.Counter[str] = collections.Counter()
         for index in range(column_count):
             value = row[index] if index < len(row) else ""
             if not value.strip():
-                missing[index] += 1
+                missing[index] += repeat
                 continue
-            nonempty[index] += 1
+            nonempty[index] += repeat
             number = numeric(value)
             if number is not None:
-                numeric_values[index].append(number)
+                numeric_count[index] += repeat
+                products[index].append(number * repeat)
+                lowest[index] = min(lowest[index], number)
+                highest[index] = max(highest[index], number)
             # Count redactions without persisting the raw value.
-            redact_text(value, redactions)
+            redact_text(value, found)
+        for name, count in found.items():
+            redactions[name] += count * repeat
+    # A header is a label: redacted like any text, while the original decides whether its column is sensitive.
+    labels = [redact_text(clean_text(header), redactions) for header in headers]
     columns: list[dict[str, Any]] = []
     for index, header in enumerate(headers):
-        values = numeric_values[index]
         column: dict[str, Any] = {
-            "name": clean_text(header) or f"column_{index + 1}",
+            "name": labels[index] or f"column_{index + 1}",
             "sensitive_name": bool(SENSITIVE_COLUMN_RE.search(clean_text(header))),
             "nonempty": nonempty[index],
             "missing": missing[index],
-            "numeric_count": len(values),
+            "numeric_count": numeric_count[index],
         }
-        if values and not column["sensitive_name"]:
+        if numeric_count[index] and not column["sensitive_name"]:
+            total = math.fsum(products[index])
             column["numeric_summary"] = {
-                "min": min(values),
-                "max": max(values),
-                "sum": math.fsum(values),
-                "mean": statistics.fmean(values),
+                "min": lowest[index],
+                "max": highest[index],
+                "sum": total,
+                "mean": total / numeric_count[index],
             }
         columns.append(column)
-    return {"columns": columns}, row_count
+    return {"columns": columns, "headers": labels}, row_count
 
 
 def prepare_csv(path: Path, redactions: collections.Counter[str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -656,10 +786,10 @@ def prepare_csv(path: Path, redactions: collections.Counter[str]) -> tuple[list[
     except StopIteration:
         headers = []
     try:
-        summary, count = summarize_table_rows(headers, reader, redactions)
+        summary, count = summarize_table_rows(headers, ((row, 1) for row in reader), redactions)
     except csv.Error as exc:
         raise PrepareError(f"CSV record parsing failed near physical line {reader.line_num}") from exc
-    summary.update({"delimiter": delimiter, "headers": [clean_text(value) for value in headers], "row_count": count})
+    summary.update({"delimiter": delimiter, "row_count": count})
     return [
         {
             "type": "table_summary",
@@ -667,7 +797,7 @@ def prepare_csv(path: Path, redactions: collections.Counter[str]) -> tuple[list[
             "data": summary,
         }
     ], {
-        "encoding": encoding,
+        **encoding,
         "rows": count,
         "columns": len(headers),
         "raw_rows": "not retained",
@@ -687,6 +817,19 @@ def ods_cell_text(cell: ET.Element) -> str:
     return clean_text(" ".join(parts))
 
 
+def ods_repetition(element: ET.Element, attribute: str, limit: int, sheet: str) -> int:
+    value = element.attrib.get(qname(ODS_TABLE_NS, attribute), "1")
+    try:
+        repeat = int(value)
+    except ValueError as exc:
+        raise PrepareError(f"ODS {attribute} is not a whole number in sheet {sheet!r}: {value[:40]!r}") from exc
+    if repeat < 1:
+        raise PrepareError(f"ODS {attribute} must be positive in sheet {sheet!r}")
+    if repeat > limit:
+        raise PrepareError(f"ODS {attribute} is excessive in sheet {sheet!r}")
+    return repeat
+
+
 def prepare_ods(path: Path, redactions: collections.Counter[str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     archive_info = archive_preflight(path)
     with zipfile.ZipFile(path, "r") as archive:
@@ -699,31 +842,23 @@ def prepare_ods(path: Path, redactions: collections.Counter[str]) -> tuple[list[
         sheet_count += 1
         name = sheet.attrib.get(qname(ODS_TABLE_NS, "name"), f"Sheet{sheet_count}")
         hidden = sheet.attrib.get(qname(ODS_TABLE_NS, "display")) == "false"
-        material_rows: list[list[str]] = []
+        material_rows: list[tuple[list[str], int]] = []
         logical_rows = 0
         formula_count = 0
         for row in sheet.findall(qname(ODS_TABLE_NS, "table-row")):
-            row_repeat = int(row.attrib.get(qname(ODS_TABLE_NS, "number-rows-repeated"), "1"))
-            # ODS producers commonly encode the unused tail of a spreadsheet as
-            # one repeated blank row. Count it arithmetically; never expand it.
-            if row_repeat < 1:
-                raise PrepareError("ODS row repetition must be positive")
-            if row_repeat > 10_000_000:
-                raise PrepareError(f"ODS row repetition is excessive in sheet {name!r}")
+            # ODS producers write equal neighbouring rows, and the unused tail of a
+            # spreadsheet, as one repeated row. Count it arithmetically; never expand it.
+            row_repeat = ods_repetition(row, "number-rows-repeated", 10_000_000, name)
             logical_rows += row_repeat
             values: list[str] = []
             pending_blanks = 0
             for cell in list(row):
                 if cell.tag not in {qname(ODS_TABLE_NS, "table-cell"), qname(ODS_TABLE_NS, "covered-table-cell")}:
                     continue
-                col_repeat = int(cell.attrib.get(qname(ODS_TABLE_NS, "number-columns-repeated"), "1"))
-                if col_repeat < 1:
-                    raise PrepareError("ODS column repetition must be positive")
-                if col_repeat > 100_000:
-                    raise PrepareError(f"ODS column repetition is excessive in sheet {name!r}")
+                col_repeat = ods_repetition(cell, "number-columns-repeated", 100_000, name)
                 value = ods_cell_text(cell)
                 if qname(ODS_TABLE_NS, "formula") in cell.attrib:
-                    formula_count += col_repeat
+                    formula_count += col_repeat * row_repeat
                 if value:
                     extent = len(values) + pending_blanks + col_repeat
                     if extent > MAX_ODS_ROW_CELLS or material_cells + extent > MAX_ODS_MATERIAL_CELLS:
@@ -741,19 +876,20 @@ def prepare_ods(path: Path, redactions: collections.Counter[str]) -> tuple[list[
             while values and not values[-1]:
                 values.pop()
             if values:
-                material_rows.append(values)
+                material_rows.append((values, row_repeat))
                 material_cells += len(values)
             if len(material_rows) > 100_000:
                 raise PrepareError(f"ODS sheet has too many material rows: {name!r}")
         total_logical_rows += logical_rows
-        headers = material_rows[0] if material_rows else []
-        data_rows = material_rows[1:] if material_rows else []
+        headers, header_repeat = material_rows[0] if material_rows else ([], 1)
+        data_rows = material_rows[1:]
+        if header_repeat > 1:  # one of the equal rows is the header, the others are data
+            data_rows.insert(0, (headers, header_repeat - 1))
         summary, material_count = summarize_table_rows(headers, data_rows, redactions)
         summary.update(
             {
                 "sheet": redact_text(name, redactions),
                 "hidden": hidden,
-                "headers": [clean_text(value) for value in headers],
                 "logical_rows_including_repetition": logical_rows,
                 "material_data_rows": material_count,
                 "formula_cell_count": formula_count,
@@ -822,7 +958,7 @@ def prepare_python(path: Path, redactions: collections.Counter[str]) -> tuple[li
             content.append(lines[end - 1])
             end += 1
         value = redact_text("\n".join(content), redactions)
-        for part_index, part in enumerate(bounded_text(value), 1):
+        for part_index, part in enumerate(bounded_lines(value), 1):
             rows.append(
                 {
                     "type": "code_chunk",
@@ -832,7 +968,7 @@ def prepare_python(path: Path, redactions: collections.Counter[str]) -> tuple[li
             )
         start = end
     return rows, {
-        "encoding": encoding,
+        **encoding,
         "language": "python",
         "syntax": syntax_status,
         "execution": "not executed or imported",
@@ -852,7 +988,7 @@ def prepare_text_or_code(path: Path, redactions: collections.Counter[str]) -> tu
         while end <= len(lines) and len("\n".join(content)) < TARGET_CHARS and end - start < 100:
             content.append(lines[end - 1])
             end += 1
-        for part_index, part in enumerate(bounded_text("\n".join(content)), 1):
+        for part_index, part in enumerate(bounded_lines("\n".join(content)), 1):
             rows.append(
                 {
                     "type": "text_chunk",
@@ -862,7 +998,7 @@ def prepare_text_or_code(path: Path, redactions: collections.Counter[str]) -> tu
             )
         start = end
     return rows, {
-        "encoding": encoding,
+        **encoding,
         "text": "static bounded line chunks",
         "execution": "not executed",
         "external_references": "not followed",
@@ -888,15 +1024,17 @@ def parser_for(path: Path):
     raise PrepareError(f"unsupported preparation format: {suffix or '[no extension]'}")
 
 
-def effective_preparation_level(source: dict[str, Any], path: Path) -> str:
+def effective_preparation_level(source: dict[str, Any], path: Path, status: str) -> str:
     existing = source.get("preparation")
     prior = existing.get("level") if isinstance(existing, dict) else None
-    if prior not in {None, "registered_only", "external_reference"}:
-        return str(prior)
     suffix = path.suffix.casefold()
+    # Older preparers called a DOCX complete even when it had pictures; do not carry that claim forward.
+    overclaimed = suffix == ".docx" and status == "partial" and prior == "complete_relevant_extraction"
+    if prior not in {None, "registered_only", "external_reference"} and not overclaimed:
+        return str(prior)
     if suffix in {".csv", ".ods"}:
         return "structured_tables"
-    if suffix == ".docx":
+    if suffix == ".docx" and status == "prepared":
         return "complete_relevant_extraction"
     return "searchable_text"
 
@@ -1033,7 +1171,10 @@ def make_prepared(
         )
     redactions: collections.Counter[str] = collections.Counter()
     parser_name, parser = parser_for(path)
-    content_rows, coverage = parser(path, redactions)
+    try:
+        content_rows, coverage = parser(path, redactions)
+    except Exception as exc:  # one source fails the whole call, so say which one
+        raise PrepareError(f"{source['source_id']} could not be prepared: {describe(exc)}") from exc
     after = store.sha256_file(path)
     if after != before:
         raise PrepareError(f"source changed during preparation: {source['source_id']}")
@@ -1078,10 +1219,9 @@ def prepare(source_ids: list[str], actor: str, upgrade: bool = False) -> dict[st
     progress = {"replaced": [], "committed": False, "verified": False, "cleanup_errors": []}
     try:
         return _prepare(source_ids, actor, upgrade, progress)
-    except (store.KBError, PrepareError, OSError) as exc:
+    except Exception as exc:
         outcome, stage = store.outcome_for(progress)
-        error = exc.payload() if isinstance(exc, store.KBError) else {"code": "prepare_failed", "message": str(exc)}
-        result = {"ok": False, "outcome": outcome, "error": error}
+        result = {"ok": False, "outcome": outcome, "error": failure(exc)}
         if outcome != "not_written":
             result["detail"] = {"write_outcome": store.write_outcome(progress, stage)}
         return result
@@ -1103,7 +1243,8 @@ def _prepare(source_ids: list[str], actor: str, upgrade: bool, progress: dict[st
     if missing:
         raise PrepareError(f"unknown source ids: {', '.join(missing)}")
     candidates: dict[Path, bytes] = {}
-    results, noops = [], []
+    results: list[dict[str, Any]] = []
+    kept: dict[str, Any] = {"already_prepared": []}
     for source_id in source_ids:
         source = lookup[source_id]
         if source.get("supersession") is not None:
@@ -1115,7 +1256,11 @@ def _prepare(source_ids: list[str], actor: str, upgrade: bool, progress: dict[st
         existing = source.get("preparation")
         if isinstance(existing, dict) and existing.get("status") in {"prepared", "partial"} and not upgrade:
             verify_one(source)
-            noops.append(source_id)
+            kept["already_prepared"].append(source_id)
+            if store.prepared_by_older_version(source):
+                kept.setdefault("prepared_by_older_version", []).append(source_id)
+                kept["hint"] = ("An older preparer wrote the text of these sources; newer ones redact and read more "
+                                "accurately. Run prepare again with --upgrade to replace it.")
             continue
         version = int(existing.get("version", 0)) + 1 if isinstance(existing, dict) else 1
         _rows, payload, result = make_prepared(source, path, version)
@@ -1130,15 +1275,14 @@ def _prepare(source_ids: list[str], actor: str, upgrade: bool, progress: dict[st
         status = "partial" if any(phrase in json.dumps(coverage, ensure_ascii=False).casefold()
                                   for phrase in ("not rendered", "not performed", "imperfect", "not retained")) else "prepared"
         source["preparation"] = {
-            "status": status, "level": effective_preparation_level(source, path),
+            "status": status, "level": effective_preparation_level(source, path, status),
             "path": destination.relative_to(KB_ROOT).as_posix(), "version": version,
             "preparer_version": PREPARER_VERSION, "source_sha256": result["source_sha256"],
             "prepared_sha256": payload_sha, "prepared_at": utc_now(), "coverage": coverage,
         }
         results.append({**result, "prepared_sha256": payload_sha, "status": status})
     if not results:
-        return {"ok": True, "outcome": "not_written", "status": "NO-OP", "revision": state.revision,
-                "already_prepared": noops}
+        return {"ok": True, "outcome": "not_written", "status": "NO-OP", "revision": state.revision, **kept}
     at = store.utc_now()
     revision = state.revision + 1
     journal = [*state.journal, {"type": "write", "rev": revision, "at": at, "by": actor,
@@ -1154,7 +1298,7 @@ def _prepare(source_ids: list[str], actor: str, upgrade: bool, progress: dict[st
         progress["uncertain"] = False
         progress["replaced"].append(destination.relative_to(KB_ROOT).as_posix())
     store.commit(state, core, state.records, journal, sources, progress)
-    return {"ok": True, "outcome": "committed", "revision": revision, "prepared": results, "already_prepared": noops}
+    return {"ok": True, "outcome": "committed", "revision": revision, "prepared": results, **kept}
 
 
 def verify_one(source: dict[str, Any]) -> dict[str, Any]:
@@ -1205,9 +1349,8 @@ def main() -> int:
             result = prepare(args.source_ids, args.actor, args.upgrade)
         else:
             result = command_verify(args)
-    except (store.KBError, PrepareError, OSError) as exc:
-        result = {"ok": False, "error": exc.payload() if isinstance(exc, store.KBError)
-                  else {"code": "prepare_failed", "message": str(exc)}}
+    except Exception as exc:
+        result = {"ok": False, "error": failure(exc)}
     emit(result, compact=args.compact)
     return 0 if result.get("ok") else 1
 

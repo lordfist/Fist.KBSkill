@@ -38,6 +38,8 @@ CORE_KEYS = {"schema", "revision", "binding", "purpose", "owner", "current_task"
 TOPIC_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
 SOURCE_ID_RE = re.compile(r"^SRC-\d{4,}$")
 SHA_RE = re.compile(r"^[0-9A-F]{64}$")
+# Raised when prepare.py extracts or redacts differently, so that evidence prepared before is reported as older.
+PREPARER_VERSION = 4
 
 
 class KBError(RuntimeError):
@@ -528,12 +530,17 @@ def prepared_rows(state: State) -> Iterable[tuple[str, dict[str, Any]]]:
                 yield source["source_id"], row
 
 
+def prepared_by_older_version(source: dict[str, Any]) -> bool:
+    version = source["preparation"].get("preparer_version")
+    return not isinstance(version, int) or version < PREPARER_VERSION
+
+
 def check_sources(state: State) -> dict[str, Any]:
     """Re-hash registered file sources. A record-only write checks only that cited source IDs exist; this is the
     check of current source bytes against the hash recorded at registration."""
     report: dict[str, Any] = {"checked": 0, "unchanged": [], "changed": [], "unavailable": [], "not_checkable": [],
-                              "prepared_changed": [], "history_verified": [], "history_unavailable": [],
-                              "history_failed": []}
+                              "prepared_changed": [], "prepared_by_older_version": [], "history_verified": [],
+                              "history_unavailable": [], "history_failed": []}
     for row in state.sources.get("sources", []):
         locator = row.get("locator", {})
         if row.get("supersession") is not None:
@@ -555,8 +562,11 @@ def check_sources(state: State) -> dict[str, Any]:
             report["changed"].append(row["source_id"])
         else:
             report["unchanged"].append(row["source_id"])
-        if prepared_check(row)["status"] in {"missing", "changed"}:
+        prepared = prepared_check(row)["status"]
+        if prepared in {"missing", "changed"}:
             report["prepared_changed"].append(row["source_id"])
+        elif prepared == "ok" and prepared_by_older_version(row):
+            report["prepared_by_older_version"].append(row["source_id"])
     return report
 
 

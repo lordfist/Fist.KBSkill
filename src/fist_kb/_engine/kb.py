@@ -89,13 +89,20 @@ def admin(args: argparse.Namespace) -> dict[str, Any]:
     state = store.load_state()
     if args.command == "validate":
         result = store.validate_state(state)
+        warnings = result["warnings"]
         report = {"ok": result["ok"], "revision": state.revision, "errors": result["errors"][:50],
-                  "error_count": len(result["errors"]), "warnings": result["warnings"][:50],
-                  "warning_count": len(result["warnings"]), "tools": store.tool_status()["status"]}
+                  "error_count": len(result["errors"]), "warnings": warnings[:50],
+                  "warning_count": len(warnings), "tools": store.tool_status()["status"]}
         if args.deep:
-            report["sources"] = store.check_sources(state)
-            report["ok"] = report["ok"] and not any(report["sources"][key] for key in ("changed", "prepared_changed",
-                                                                                        "history_failed"))
+            sources = report["sources"] = store.check_sources(state)
+            report["ok"] = report["ok"] and not any(sources[key] for key in ("changed", "prepared_changed",
+                                                                             "history_failed"))
+            if missing := sources["unavailable"]:
+                # First, so that a long list of record warnings cannot push it out of the report.
+                warnings = [f"{len(missing)} registered original file(s) cannot be found, so their content can no "
+                            f"longer be checked: {', '.join(missing[:10])}{', ...' if len(missing) > 10 else ''}",
+                            *warnings]
+                report.update(warnings=warnings[:50], warning_count=len(warnings))
         return report
     if args.command == "export":
         return {"ok": True, "core": state.core, "records": state.records, "journal": state.journal,
