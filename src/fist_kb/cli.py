@@ -7,11 +7,13 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import uuid
 
 from .runtime import configured_root
 
 
+LOCK_WAIT = 10.0  # Seconds that a write waits for another one, so that parallel calls queue up.
 PROJECT_COMMANDS = {"read", "write", "admin", "prepare", "guest"}
 
 
@@ -30,17 +32,28 @@ class WriteLocked(RuntimeError):
     code = "write_locked"
 
 
+def _acquire(lock: Path) -> int:
+    deadline = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            return os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except (FileExistsError, PermissionError) as error:  # Windows denies access while the old lock is being deleted
+            if time.monotonic() >= deadline:
+                if isinstance(error, PermissionError):
+                    raise
+                raise WriteLocked(f"Another write has held {lock} for more than {LOCK_WAIT:.0f} seconds. No write was "
+                                  "started, so the same request can be sent again. If a stopped write left the lock, its "
+                                  "PID is in the file: delete the file only when that process is gone.") from error
+        time.sleep(0.05)
+
+
 def _run_engine(command: list[str], env: dict[str, str], root, *, mutating: bool, stdin) -> int:
     """Serialize public writes; stale locks require explicit inspection."""
     lock = root / ".write.lock"
     payload = json.dumps({"pid": os.getpid(), "token": uuid.uuid4().hex},
                          separators=(",", ":")).encode("utf-8")
     if mutating:
-        try:
-            descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError as error:
-            raise WriteLocked(f"Another write owns {lock}. No write was started. Inspect its PID and state; "
-                              "never remove an active lock or blindly retry an uncertain write.") from error
+        descriptor = _acquire(lock)
         try:
             with os.fdopen(descriptor, "wb") as handle:
                 handle.write(payload)

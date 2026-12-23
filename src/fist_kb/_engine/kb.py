@@ -71,21 +71,17 @@ def admin(args: argparse.Namespace) -> dict[str, Any]:
             raise store.KBError("request_invalid", "migrate-v07 needs --from OLD_KNOWLEDGEBASE and --by NAME")
         return kb_migrate.migrate(args.source, args.by, args.purpose, args.dry_run)
     if args.command == "recover":
-        report: dict[str, Any] = {"ok": True, "staging_files": sorted(path.name for path in store.KB_ROOT.glob(".*.tmp"))}
+        if args.apply:
+            with store.writing():
+                return store.recover(apply=True)
         try:
-            core = store.read_json_file(store.CORE_PATH)
-            store.require_v08(core)
-            report["revision"] = core.get("revision")
-            report["files"] = {name: {"recorded": core.get("state_files", {}).get(name),
-                                      "actual": store.sha256_file(path) if path.exists() else None}
-                               for name, path in store.STATE_FILES.items()}
-            report["consistent"] = all(item["recorded"] == item["actual"] for item in report["files"].values())
+            return store.recover()
         except store.KBError as exc:
             if exc.code == "v07_kb_requires_migration":
                 raise  # An intact older layout, not a state to recover.
-            report["core_error"] = exc.payload()
-        report["next"] = "Inspection only; nothing was changed. Report this to the owner before any write."
-        return report
+            return {"ok": True, "staging_files": [path.name for path in store.staging_files()], "core_error": exc.payload(),
+                    "next": "Inspection only; nothing was changed. core.json itself is damaged: the owner can restore the "
+                            "whole KnowledgeBase folder from a backup."}
     if args.command == "viewer":
         from . import kb_viewer
         return kb_viewer.command(args.action)
@@ -125,6 +121,7 @@ def main(argv: list[str] | None = None) -> int:
                                                        "export", "viewer"])
     admin_parser.add_argument("action", nargs="?", help="viewer: install, refresh, remove or status")
     admin_parser.add_argument("--from", dest="source")
+    admin_parser.add_argument("--apply", action="store_true", help="recover: finish or undo an interrupted write")
     admin_parser.add_argument("--deep", action="store_true", help="validate: also re-hash registered file sources")
     admin_parser.add_argument("--dry-run", action="store_true", help="migrate-v07: build and check in memory, write nothing")
     admin_parser.add_argument("--by")

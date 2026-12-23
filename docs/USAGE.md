@@ -42,6 +42,7 @@ The selection names its own project folder, so a copied file or a moved project 
 | `sources.json` | Source catalog. |
 | `.pending/` | Unconfirmed previews; cleared by any commit. |
 | `prepared/` | Prepared source evidence, one JSONL file per prepared source. |
+| `.commit.lock` | Empty; lets one write run at a time. It can stay: the operating system ends the lock with the process that holds it. |
 
 There are no request or transaction files. Do not edit state files by hand: the hashes in core detect it, and every call then reports `recovery_required`.
 
@@ -212,16 +213,20 @@ A missing preview ID that names an older revision is reported as stale. This des
 
 ## Outcomes and recovery
 
-Every write is one commit. It stages every changed file on the same volume, checks that the KB did not change in between, replaces the state files and then `core.json` last, reloads and validates.
+Every write is one commit. It stages every changed file on the same volume, checks that the KB did not change in between, waits until no other program holds one of the files open, replaces the state files and then `core.json` last, reloads and validates. If a replacement fails before `core.json`, the old files are put back and the outcome is `not_written`. Parallel writes wait for each other for up to 10 seconds, and a read waits for a commit under way.
 
 | Outcome | Meaning and what to do |
 | --- | --- |
 | `committed` | Committed and verified |
-| `not_written` | Nothing was published; fix the request and send it again |
+| `not_written` | Nothing was published; do what `next` says and send the request again |
 | `committed_unverified` | Core was replaced but verification failed: stop writing and report |
-| `uncertain` | Some files were replaced, or a replacement cannot be established: do not resend; check `kb_read({"request": ID})` when you sent a `request_id`, otherwise the orientation, and report |
+| `uncertain` | Rare: some files were replaced and could not be put back. Do not resend; check `kb_read({"request": ID})` when you sent a `request_id`, otherwise the orientation, and report |
 
-Non-committed outcomes carry `detail.write_outcome` with the stage, replaced files and cleanup errors. Broken pipes, timeouts or missing output establish neither success nor failure. Never retry a failed write automatically. The public CLI serializes writes with an exclusive `.write.lock` in the KB folder; a busy writer is reported as `write_locked` without automatic retry. Termination may leave a lock behind: check its process and the committed state before removing a confirmed stale lock. A commit may be complete even if lock cleanup failed; that result keeps the engine's outcome and adds `cli_diagnostics`; do not replay it.
+`detail.write_outcome` gives the stage, replaced files, whether a rollback was done and cleanup errors when a commit was interrupted. Broken pipes, timeouts or missing output establish neither success nor failure: check before you send anything again.
+
+**An interrupted commit.** If the process is killed or the computer stops in the middle of the replacement, the files no longer belong together and every call answers `recovery_required`. `fist-kb --kb KB admin recover` then says, without changing anything, whether the write can be finished (`"repair": "finish"`) or undone (`"undo"`) from the files it left. With the owner's consent, `admin recover --apply` does that, checks the result and removes the leftovers. It uses only complete, matching files and never edits a hash to make a state fit; otherwise it answers `not_repairable`, and the owner can restore the whole `KnowledgeBase` folder from a backup. On Windows, a commit that returned `committed` is safe against a crash of the program; whether it also survives a power loss right afterwards depends on the system. Keep backups of a KB that matters.
+
+The public CLI also keeps an exclusive `.write.lock` in the KB folder during a write, which older versions respect too. Termination may leave that file behind: delete it only when the process whose PID it holds is gone. A commit may be complete even if lock cleanup failed; that result keeps the engine's outcome and adds `cli_diagnostics`; do not replay it.
 
 ## Errors
 
@@ -246,7 +251,10 @@ Errors come as `{"ok": false, "outcome": "not_written", "error": {"code", "messa
 | `tools_unverified` | Installed package files differ from the package manifest; writes are refused until the reviewed package is reinstalled |
 | `revision_changed` | The KB changed between pages; read again |
 | `concurrent_write` | Another writer changed the KB during this write; nothing was written |
-| `write_locked` | Another public write holds the KB's `.write.lock`; nothing was started |
+| `write_locked` | Another write was still running after 10 seconds; nothing was started, so the same request can be sent again |
+| `file_in_use` | Another program holds a KB file open, or the folder is protected; nothing was written |
+| `commit_interrupted` | A commit stopped halfway and the old files could not be put back; do not write, run `admin recover` |
+| `not_repairable` | `admin recover --apply` found no complete state in the files that were left; nothing was changed |
 | `recovery_required`, `invalid_state`, `verification_failed` | State does not match core or does not validate; do not write; run `fist-kb --kb KB admin recover` and report |
 | `reader_dependency_changed`, `reader_unavailable`, `guest_access_disabled` | Guest reader refusals ([guest reads](EVIDENCE.md#read-another-owners-kb-as-a-guest)) |
 | `missing_state`, `invalid_json`, `invalid_encoding`, `invalid_schema`, `io_error`, `internal_error` | The KB files or the installation are damaged or unreadable; report |
@@ -268,7 +276,7 @@ Errors come as `{"ok": false, "outcome": "not_written", "error": {"code", "messa
 | `validate [--deep]` | Full validation with warnings; `--deep` re-hashes file sources and prepared evidence, warns about registered files that are gone and lists evidence that an older version prepared |
 | `verify-tools` | Compares the installed package files with the package manifest |
 | `migrate-v07 --from OLD_KNOWLEDGEBASE --by NAME [--dry-run]` | Migrates a 0.3.x KB into this new, empty KB folder; `--dry-run` writes nothing |
-| `recover` | Inspection only: recorded and actual hashes, staging files |
+| `recover [--apply]` | Recorded and actual hashes, staging files and what an interrupted write can still become; only `--apply` changes anything |
 | `export` | The whole state as one JSON object |
 | `viewer install\|refresh\|remove\|status` | Optional read-only viewer: `install` puts `kb-viewer.html`, `kb-viewer-server.py` and a launcher for the system it runs on (`open-kb-viewer.cmd` on Windows, `open-kb-viewer.sh` elsewhere) into the KB folder. `refresh` brings them up to date and adds this system's launcher, `remove` deletes them; the KB state is never changed |
 

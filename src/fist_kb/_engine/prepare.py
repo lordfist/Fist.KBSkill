@@ -1339,15 +1339,16 @@ def command_inspect(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def prepare(source_ids: list[str], actor: str, upgrade: bool = False) -> dict[str, Any]:
-    """Prepare registered file sources as one revision. Prepared files are published first, then the catalog and
-    core through the v08 commit (core last); a failure after a prepared file is replaced reports uncertain."""
+    """Prepare registered file sources as one revision. Prepared files, catalog and core are published by one commit,
+    core last; a commit that cannot finish puts the earlier prepared files back."""
     progress = {"replaced": [], "committed": False, "verified": False, "cleanup_errors": []}
     try:
-        return _prepare(source_ids, actor, upgrade, progress)
+        with store.writing():
+            return _prepare(source_ids, actor, upgrade, progress)
     except Exception as exc:
         outcome, stage = store.outcome_for(progress)
         result = {"ok": False, "outcome": outcome, "error": failure(exc)}
-        if outcome != "not_written":
+        if outcome != "not_written" or progress.get("rolled_back"):
             result["detail"] = {"write_outcome": store.write_outcome(progress, stage)}
         return result
 
@@ -1393,8 +1394,10 @@ def _prepare(source_ids: list[str], actor: str, upgrade: bool, progress: dict[st
         if not store.within(destination, KB_ROOT):
             raise PrepareError(f"prepared destination escapes KnowledgeBase: {destination}")
         payload_sha = store.sha256_bytes(payload)
-        if destination.exists() and not upgrade and store.sha256_file(destination) != payload_sha:
-            raise PrepareError(f"prepared destination already exists with different content: {destination.name}")
+        # Without a catalog entry the file is only a leftover of an interrupted preparation, and may be replaced.
+        if existing and destination.exists() and not upgrade and store.sha256_file(destination) != payload_sha:
+            raise PrepareError(f"prepared destination already exists with different content: {destination.name}; "
+                               "run again with --upgrade to replace it")
         candidates[destination] = payload
         coverage = result["coverage"]
         status = "partial" if any(phrase in json.dumps(coverage, ensure_ascii=False).casefold()
@@ -1417,13 +1420,7 @@ def _prepare(source_ids: list[str], actor: str, upgrade: bool, progress: dict[st
     core = {**state.core, "revision": revision,
             "last_write": {"rev": revision, "at": at, "by": actor, "note": f"prepared {len(results)} source(s)"}}
     PREPARED_ROOT.mkdir(exist_ok=True)
-    for destination, payload in sorted(candidates.items(), key=lambda item: str(item[0])):
-        staged = store.stage_file(destination, payload)
-        progress["uncertain"] = True
-        os.replace(staged, destination)
-        progress["uncertain"] = False
-        progress["replaced"].append(destination.relative_to(KB_ROOT).as_posix())
-    store.commit(state, core, state.records, journal, sources, progress)
+    store.commit(state, core, state.records, journal, sources, progress, dict(sorted(candidates.items())))
     return {"ok": True, "outcome": "committed", "revision": revision, "prepared": results, **kept}
 
 

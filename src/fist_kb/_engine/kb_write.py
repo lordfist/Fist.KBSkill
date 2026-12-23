@@ -65,7 +65,8 @@ def write(request: Any) -> dict[str, Any]:
     """The kb_write operation. Never raises; every result names its outcome."""
     progress = {"replaced": [], "committed": False, "verified": False, "cleanup_errors": []}
     try:
-        return _write(request, progress)
+        with store.writing():
+            return _write(request, progress)
     except KBError as exc:
         return failure(progress, exc.payload())
     except Exception as exc:  # An unexpected failure still gets an honest outcome.
@@ -78,14 +79,16 @@ def failure(progress: dict[str, Any], error: dict[str, Any]) -> dict[str, Any]:
         "not_written": "Nothing was written. Fix the request and send it again.",
         "committed_unverified": "The write is committed but not verified. Stop writing, run kb_read({}) and report.",
         "uncertain": "Publication cannot be established. Do not resend: check kb_read({\"request\": ID}) or "
-                     "kb_read({}) and report.",
+                     "kb_read({}) and report. 'admin recover' says whether an interrupted write can be finished.",
         "committed": "The write is committed and verified; only reporting failed.",
     }[outcome]
-    if outcome == "not_written" and error.get("code") in {"request_id_conflict", "preview_stale",
-                                                          "v07_kb_requires_migration"}:
+    if outcome == "not_written" and error.get("code") in {"request_id_conflict", "preview_stale", "write_locked",
+                                                          "file_in_use", "v07_kb_requires_migration"}:
         advice = error["hint"]
+    elif progress.get("rolled_back"):
+        advice = "Nothing was written: the commit stopped halfway and the old files were put back. Send the request again."
     result = {"ok": outcome == "committed", "outcome": outcome, "error": error, "next": advice}
-    if outcome != "not_written":
+    if outcome != "not_written" or progress.get("rolled_back"):
         result["detail"] = {"write_outcome": store.write_outcome(progress, stage)}
     return result
 

@@ -60,7 +60,7 @@ Kinds, statuses and extra fields (every kind also has `title`, `statement`, `top
 3. The call commits all its changes as one revision or none, and echoes what it stored. Read the echo; correct a mistake with another write before anything relies on it. Use `"preview": true` and then `{"confirm": PREVIEW_ID, "by": ...}` only when you want to inspect a change first. Add a `request_id` when a resend after an interruption must not write twice.
 4. Report what was actually saved: record IDs and revision.
 
-On a failed or uncertain write, inspect `outcome`, the structured error and any `cli_diagnostics`. `not_written`: fix and resend. `committed_unverified`: stop writing and report. `uncertain` or a timeout: do not resend; check `{"request": ID}` (or the orientation) and report. Never retry automatically. `write_locked` means another write is in progress: do not remove its lock. Coordinate writers. Structural validation does not establish truth.
+On a failed or uncertain write, inspect `outcome`, the structured error and any `cli_diagnostics`. `not_written`: do what `next` says and resend. `committed_unverified`: stop writing and report. `uncertain` or a timeout: do not resend; check `{"request": ID}` (or the orientation) and report. Never retry an uncertain write. `write_locked` and `file_in_use` mean that nothing was written and the same request can be sent again later; do not remove a lock. On `recovery_required` or `commit_interrupted` stop writing, run `admin recover` (it only looks) and tell the owner what it says; use `admin recover --apply` only with the owner's consent. Structural validation does not establish truth.
 
 ## Continuity and limits
 
