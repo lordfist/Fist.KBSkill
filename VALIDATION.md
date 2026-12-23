@@ -1,5 +1,21 @@
 # Verification
 
+## 0.4.5 · 2026-12-23
+
+| Check | Result |
+| --- | --- |
+| Windows, Python 3.12.15 | All 196 tests ran, each in its own process. 194 passed; the headless desktop-picker case and one that needs symbolic links skipped. |
+| Ubuntu 26.04 under WSL, Python 3.14.4 | The same 196 tests. 192 passed; three Windows-only cases and the hook-command case, which needs uv, skipped. |
+| Reported defects | The findings of a user's review of 0.4.2 were checked against 0.4.4, and those that still held were fixed or documented. The user's scripts for unlocked reads, torn commits, parallel calls and the order of preparation reproduce the faults on 0.4.4 and no longer on 0.4.5. |
+| Killed writes | A write was killed 780 times at random moments inside its commit or rollback (300 on Windows, 480 on Linux), with slowed file steps. Every KB could be finished or undone, and always with the right write. |
+| Interrupted writes | About 3,000 interrupts like Ctrl+C at random moments of a write on Linux. Every KB stayed whole. Both attacks find defects in earlier development versions of this release, so they can see what they look for. |
+| Protections | Twelve protections of the commit were removed one at a time. The tests notice each one. |
+| Old and new version | 0.4.4 and 0.4.5 took turns on one KB with writes, preparations and upgrades: both read everything, and their exports were identical. Two versions that write at the same time are not safe; update every agent that uses the KB. |
+| Independent reviews | Four reviews by separate Claude agents that had not written the code: evidence, core and setup, storage, and the short write form. Their findings are fixed. The last two then examined the fixes and found one more serious defect, which is fixed and has a test. |
+| Distribution | The wheel, in a fresh environment, created a synthetic KB in a path with `č`, wrote, read, verified its files and installed the viewer, which showed the records and an upgraded preparation in a Chromium-based browser. The unpacked plugin ZIP installed into a project through Windows PowerShell and uninstalled again, keeping the KB. |
+
+Not checked: a real power loss, network drives, macOS, PDF preparation (pypdf was not installed), DOCX and ODS files saved by real office programs, a marketplace installation of 0.4.5, and whether language models make fewer mistakes with the short write form.
+
 ## 0.4.4 · 2026-12-22
 
 | Check | Result |
