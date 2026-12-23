@@ -61,7 +61,7 @@ Every record keeps its ID. Known fields map to the new fields; tags and routes b
 
 ## Orientation in context
 
-`kb_read({})` returns the orientation. It is one page of about 6,000 estimated tokens by default, with core and the current task first; when `complete` is false, continue as below. Read it again only after context loss, after switching KBs, or when a result shows a revision your own writes do not explain (another writer). Your own write returns the new revision and echoes what it stored.
+`kb_read({})` returns the orientation. It is one page of about 6,000 estimated tokens by default, with core and the current task first; when `complete` is false, continue as below. When it applies, the first page also has `reminders`: `current_task` when the task that core points at is already completed or cancelled, and `stale_tasks` with the count of unfinished tasks without an update for 21 days or more and the three oldest (`id`, `days`, and `waiting_for: "owner"` for `awaiting_owner`). A log entry counts as an update. Read it again only after context loss, after switching KBs, or when a result shows a revision your own writes do not explain (another writer). Your own write returns the new revision and echoes what it stored.
 
 ### Session-start hook
 

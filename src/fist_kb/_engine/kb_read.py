@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import datetime as dt
 import difflib
 import functools
 import json
@@ -33,6 +34,8 @@ STATUS_WEIGHT = {"superseded": 0.5, "historical": 0.5, "disputed": 0.75, "cancel
 SUMMARY_STATEMENT = 240
 ORIENTATION_LOG = 3
 RECENT_WRITES = 5
+FINAL_TASK = {"completed", "cancelled"}
+STALE_DAYS, STALE_SHOWN = 21, 3
 AUTOMATIC_VIEW = {"created_rev"}
 
 
@@ -63,6 +66,8 @@ def _read(request: Any) -> dict[str, Any]:
         raise KBError("revision_changed", f"the KB changed since the first page (revision {token_revision} -> "
                       f"{state.revision})", "Read again without continue.")
     meta, parts = build(state, request)
+    if offset:
+        meta.pop("reminders", None)  # Once, on the first page.
     capacity = budget - PAGE_RESERVE
     split = [piece for part in parts for piece in split_part(part, capacity)]
     page, used = [], 0
@@ -182,7 +187,42 @@ def orientation(state: store.State) -> tuple[dict[str, Any], list[dict[str, Any]
     for rid in state.core.get("pinned", []):
         if rid != task_id and rid in state.by_id:
             parts.append({"pinned": view(state, state.by_id[rid], {})})
-    return {"mode": "orientation"}, parts
+    meta: dict[str, Any] = {"mode": "orientation"}
+    due = reminders(state)
+    if due:
+        meta["reminders"] = due
+    return meta, parts
+
+
+def reminders(state: store.State) -> dict[str, Any]:
+    """What the task records themselves show to be out of date; empty when nothing is. Short, as page metadata."""
+    result: dict[str, Any] = {}
+    current = state.by_id.get(state.core.get("current_task"))
+    if current and current["status"] in FINAL_TASK:
+        result["current_task"] = (f"{current['id']} is {current['status']}: point core.current_task at the next task, "
+                                  "or set it to null.")
+    now = dt.datetime.fromisoformat(store.utc_now())
+    stale = [(days, row) for row in state.records if row["kind"] == "task" and row["status"] not in FINAL_TASK
+             and (days := idle_days(row, now)) >= STALE_DAYS]
+    if stale:
+        stale.sort(key=lambda item: -item[0])
+        waiting = any(row["status"] == "awaiting_owner" for _, row in stale)
+        result["stale_tasks"] = {
+            "count": len(stale),
+            "oldest": [{"id": row["id"], "days": days, **({"waiting_for": "owner"} if row["status"] == "awaiting_owner"
+                                                          else {})} for days, row in stale[:STALE_SHOWN]],
+            "advice": f"No update for {STALE_DAYS} days or more: update, finish or cancel them."
+                      + (" Ask the owner about those that wait for the owner." if waiting else "")}
+    return result
+
+
+def idle_days(row: dict[str, Any], now: dt.datetime) -> int:
+    """Whole days since the record's last update; 0 when its date is missing or unusual, as imported ones may be."""
+    try:
+        then = dt.datetime.fromisoformat(row["updated_at"])
+        return (now - (then if then.tzinfo else then.replace(tzinfo=dt.timezone.utc))).days
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return 0
 
 
 def index(state: store.State) -> dict[str, Any]:
@@ -192,7 +232,7 @@ def index(state: store.State) -> dict[str, Any]:
         counts[row["kind"]][row["status"]] += 1
     open_questions = [row["id"] for row in state.records if row["kind"] == "open_question" and row["status"] == "open"]
     active_tasks = [row["id"] for row in state.records if row["kind"] == "task"
-                    and row["status"] not in {"completed", "cancelled"}]
+                    and row["status"] not in FINAL_TASK]
     return {"counts": counts, "topics": state.topics(), "open_questions": open_questions[-10:],
             "active_tasks": active_tasks[-10:], "sources": len(state.sources.get("sources", []))}
 

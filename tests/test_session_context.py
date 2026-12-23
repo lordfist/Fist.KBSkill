@@ -113,6 +113,27 @@ class SessionContextTests(unittest.TestCase):
         self.assertEqual(snapshot(old), before)
         self.assertTrue(root.is_dir())
 
+    def test_a_forgotten_task_is_mentioned_at_session_start(self):
+        kb = KnowledgeBase(self.kb)
+        task = {"new": {"kind": "task", "title": "Naslov č", "statement": "Synthetic č. " * 90}}
+        self.assertEqual(kb.write({"by": "fixture", "changes": [task] * 4})["outcome"], "committed")
+        self.assertEqual(kb.write({"by": "fixture", "expect_revision": 2, "changes": [
+            {"core": {"current_task": "TASK-0001"}}, {"status": {"id": "TASK-0001", "status": "completed"}}]})["outcome"],
+            "committed")
+        self.assertNotIn("stale_tasks", self.hook("--project", self.project))
+        records = self.kb / "records.jsonl"
+        rows = [{**json.loads(line), "updated_at": "2020-01-01T00:00:00+00:00"} for line in records.read_text("utf-8").splitlines()]
+        records.write_bytes("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode())
+        core = json.loads((self.kb / "core.json").read_bytes())
+        core["state_files"]["records"] = hashlib.sha256(records.read_bytes()).hexdigest().upper()
+        (self.kb / "core.json").write_text(json.dumps(core), encoding="utf-8")
+        text = self.hook("--project", self.project)
+        self.assertLessEqual(len(text.encode("utf-8")), OUTPUT_LIMIT)
+        due = json.loads(text.splitlines()[-1])["reminders"]
+        self.assertIn("TASK-0001 is completed", due["current_task"])
+        self.assertEqual((due["stale_tasks"]["count"], due["stale_tasks"]["oldest"][0]["id"]), (3, "TASK-0002"))
+        self.assertEqual(self.shown_core(text), self.core())
+
     def test_large_orientation_gets_a_first_page_within_the_limit(self):
         kb = KnowledgeBase(self.kb)
         changes = [{"new": {"ref": "t", "kind": "task", "title": "Ship the parser", "statement": "Ship it. " * 100,

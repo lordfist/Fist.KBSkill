@@ -449,6 +449,56 @@ class OrientationAndFindTest(unittest.TestCase):
         self.assertIsNone(hint["current_task"])
         self.assertIn("kind", hint["hint"])
 
+    def read_at(self, kb: KB, now: str, request: dict | None = None) -> dict:
+        """One read with the engine's clock set to a fixed time."""
+        return kb.engine_script(
+            "import json, sys\nfrom fist_kb._engine import kb_read, kb_store\n"
+            "kb_store.utc_now = lambda: sys.argv[1]\nprint(json.dumps(kb_read.read(json.loads(sys.argv[2]))))\n",
+            now, json.dumps(request or {}))
+
+    def test_reminders_name_a_finished_current_task_and_the_oldest_idle_ones(self):
+        kb = KB(self)
+        kb.write({"changes": [new("task", f"Task {n}", "Synthetic") for n in range(1, 10)]
+                  + [{"core": {"current_task": "TASK-0001"}}]})
+        rows = kb.cli("admin", "export")["records"]
+        dates = ["2026-03-01T12:00:00+00:00", "2026-02-09T12:00:00+00:00", "2026-02-08T12:00:00+00:00", "2026-01-01",
+                 "2025-12-01T12:00:00Z", "2026-01-31T12:00:00+00:00", "last spring", None, "2025-01-01T00:00:00+00:00"]
+        for row, date in zip(rows, dates):
+            row.update(created_at="2020-01-01T00:00:00+00:00", updated_at=date)  # Creation never counts.
+        rows[4]["status"], rows[8]["status"] = "awaiting_owner", "cancelled"
+        del rows[7]["updated_at"]
+        kb.import_records(rows)
+        now = "2026-03-01T12:00:00+00:00"
+        first = self.read_at(kb, now)
+        self.assertEqual(first["reminders"], {"stale_tasks": {
+            "count": 4, "oldest": [{"id": "TASK-0005", "days": 90, "waiting_for": "owner"}, {"id": "TASK-0004", "days": 59},
+                                   {"id": "TASK-0006", "days": 29}],
+            "advice": "No update for 21 days or more: update, finish or cancel them. Ask the owner about those that wait "
+                      "for the owner."}})
+        self.assertNotIn("reminders", self.read_at(kb, "2025-12-01T12:00:00+00:00"), "a clock behind the dates is no error")
+        rows[0]["status"] = "completed"
+        kb.import_records(rows)
+        due = self.read_at(kb, now)
+        self.assertRegex(due["reminders"]["current_task"], "^TASK-0001 is completed: .*core.current_task .*null")
+        self.assertEqual(due["results"][0], first["results"][0], "the content of the page is unchanged")
+        meta = {key: value for key, value in due.items() if key != "results"}
+        self.assertLess(len(json.dumps(meta, ensure_ascii=False).encode()) / 3, 225, "half the page reserve")
+        pages, page = [], self.read_at(kb, now, {"budget": 600})
+        self.assertIn("reminders", page)
+        while not page["complete"]:
+            pages.extend(page["results"])
+            page = self.read_at(kb, now, {"continue": page["continue"]})
+            self.assertNotIn("reminders", page)
+        self.assertGreater(len(pages + page["results"]), 3)
+        self.assertNotIn("reminders", self.read_at(kb, now, {"ids": ["TASK-0002"]}))
+
+    def test_reminders_know_every_task_status(self):
+        final = KB(self).engine_script("import json\nfrom fist_kb._engine import kb_read\n"
+                                       "print(json.dumps(sorted(kb_read.FINAL_TASK)))\n")
+        schema = json.loads((PACKAGE / "_engine" / "kb_schema.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(schema["kinds"]["task"]["statuses"]) - set(final),
+                         {"active", "awaiting_owner", "blocked", "paused"}, "decide whether a new status is final")
+
     def test_binding_refuses_moved_kb(self):
         kb = KB(self)
         moved = kb.root.parent / "moved"
