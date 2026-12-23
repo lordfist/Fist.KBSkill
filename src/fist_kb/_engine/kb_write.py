@@ -55,7 +55,8 @@ def failure(progress: dict[str, Any], error: dict[str, Any]) -> dict[str, Any]:
                      "kb_read({}) and report.",
         "committed": "The write is committed and verified; only reporting failed.",
     }[outcome]
-    if outcome == "not_written" and error.get("code") in {"request_id_conflict", "preview_stale"}:
+    if outcome == "not_written" and error.get("code") in {"request_id_conflict", "preview_stale",
+                                                          "v07_kb_requires_migration"}:
         advice = error["hint"]
     result = {"ok": outcome == "committed", "outcome": outcome, "error": error, "next": advice}
     if outcome != "not_written":
@@ -90,7 +91,7 @@ def _write(request: Any, progress: dict[str, Any]) -> dict[str, Any]:
         if repeated:
             return repeated
     expected = request.get("expect_revision")
-    if expected is not None and (not isinstance(expected, int) or not 1 <= expected <= state.revision):
+    if expected is not None and (type(expected) is not int or not 1 <= expected <= state.revision):
         raise KBError("request_invalid", f"expect_revision must be a revision from 1 to {state.revision}",
                       "Use the revision of the read or write result your change is based on.")
     note = request.get("note")
@@ -308,11 +309,14 @@ class Builder:
         return self.by_id[rid]
 
     def fresh(self, row: dict[str, Any], index: int) -> dict[str, Any]:
-        """A replacing operation must be based on the target's current revision: refuse a stale view."""
+        """A replacing operation must be based on the target's current revision: refuse a stale view. The write that
+        last changed the record is named by its revision too: superseding another record by this one updates it
+        without an operation of its own."""
         if row["id"] not in self.created and self.expected is not None and row.get("updated_rev", 0) > self.expected:
             since = [{"rev": entry["rev"], "by": entry.get("by"), "note": entry.get("note")}
                      for entry in self.base.writes if entry["rev"] > self.expected
-                     and any(op.get("id") == row["id"] for op in entry.get("ops", []))][-5:]
+                     and (entry["rev"] == row["updated_rev"]
+                          or any(op.get("id") == row["id"] for op in entry.get("ops", [])))][-5:]
             raise KBError("stale_target", f"change {index}: {row['id']} changed at revision {row['updated_rev']}, after "
                           f"the revision {self.expected} this change is based on", "Nothing was written. Read the "
                           "record again and resend with the new revision.", change=index, id=row["id"],
@@ -549,7 +553,7 @@ class Builder:
         row = self.fresh(self.record(body["id"], index), index)
         number = body["history"]
         entries = [item for item in self.journal if item.get("type") == "history" and item.get("id") == row["id"]
-                   and item.get("n") == number]
+                   and type(number) is int and item.get("n") == number]
         if not entries:
             raise KBError("history_unknown", f"change {index}: {row['id']} has no history entry {number!r}",
                           "Read the record with \"history\": true to see its entries.", change=index)

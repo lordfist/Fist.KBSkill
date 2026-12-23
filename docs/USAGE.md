@@ -23,7 +23,7 @@ fist-kb init /absolute/path/to/project --purpose "What this KB is for" --owner "
 fist-kb --kb /absolute/path/to/project/KnowledgeBase admin validate
 ```
 
-Initialization creates `KnowledgeBase` and refuses an existing KB. The KB is bound to its parent folder (`core.binding.root`): a copied or moved KB refuses to load instead of silently rebinding. For project evidence, put the KB directly under the actual project root. A separate store has its own parent as the evidence boundary; setup requires explicit acknowledgement and never expands source access. It does not import conversations. `FIST_KB_ROOT` can supply the same path when `--kb` is omitted; it names the KB directory, not its parent.
+Initialization creates `KnowledgeBase` and refuses an existing KB. The KB is bound to its parent folder (`core.binding.root`): a copied or moved KB refuses to load instead of silently rebinding. Setup and `kb_status` then answer `kb_bound_elsewhere` with both folders; the owner decides whether to use the KB at its original path or to start a new one. For project evidence, put the KB directly under the actual project root. A separate store has its own parent as the evidence boundary; setup requires explicit acknowledgement and never expands source access. It does not import conversations. `FIST_KB_ROOT` can supply the same path when `--kb` is omitted; it names the KB directory, not its parent.
 
 A project with a saved selection (`.fist-kb.json`, written by `fist-kb setup` or `kb_setup`) can be named instead of its KB. `--project` goes before the command, accepts a relative path, works for `read`, `write`, `admin`, `prepare` and `guest`, and ignores `FIST_KB_ROOT`, like the project-mode MCP server:
 
@@ -31,6 +31,8 @@ A project with a saved selection (`.fist-kb.json`, written by `fist-kb setup` or
 fist-kb setup /absolute/path/to/project --mode create --folder /absolute/path/to/project
 fist-kb --project . read '{"topic": "startup_checks"}'
 ```
+
+The selection names its own project folder, so a copied file or a moved project is refused, as is a damaged file. Run setup again with `--replace` (`replace=true` in `kb_setup`) to choose the KB anew. The old file is kept under `.fist-kb/backup/`, and the result names the copy.
 
 | File | Purpose |
 | --- | --- |
@@ -45,7 +47,7 @@ There are no request or transaction files. Do not edit state files by hand: the 
 
 ### Upgrade a KB from Fist KB 0.3.x
 
-Fist KB 0.4.0 uses a new data layout and reads a 0.3.x KB only through a one-time migration. `kb_status` and the session-start hook report such a KB with `v07_kb_requires_migration`. With the user's consent, plugin setup migrates it (`kb_setup` with mode `migrate` and `by`, your name) into a new sibling folder, `KnowledgeBase.v08`, and selects that folder. The parent stays the same, so the evidence boundary does not change. The old KB is only read and stays as it was; remove or archive it yourself once you no longer need it.
+Fist KB 0.4.0 uses a new data layout and reads a 0.3.x KB only through a one-time migration. `kb_status`, the session-start hook and every read, write and admin command report such a KB with `v07_kb_requires_migration`; it is not damaged. With the user's consent, plugin setup migrates it (`kb_setup` with mode `migrate` and `by`, your name) into a new sibling folder, `KnowledgeBase.v08`, and selects that folder. The parent stays the same, so the evidence boundary does not change. The old KB is only read and stays as it was; remove or archive it yourself once you no longer need it.
 
 From the CLI, measure first and then migrate into a new, empty folder:
 
@@ -55,7 +57,7 @@ fist-kb --kb /absolute/path/to/project/KnowledgeBase.v08 admin migrate-v07 --fro
 fist-kb --kb /absolute/path/to/project/KnowledgeBase.v08 admin migrate-v07 --from /absolute/path/to/project/KnowledgeBase --by "Your name"
 ```
 
-Every record keeps its ID. Known fields map to the new fields; tags and routes become topics (route order becomes the route's `lead`); note arrays become dated log entries; other fields become labelled log entries ("imported field NAME: ..."). Statuses the new kinds do not allow are remapped and the original is logged. One migration record keeps the old core and catalog values verbatim. Before anything is published, every old field is rebuilt from where it was put and compared type-exactly; any difference publishes nothing. The report lists `lossless`, `spill_rate`, `status_remapped`, `navigation_changes`, `over_limit_warnings` and `task_candidates`. Afterwards, create a `task` record if the work has one and set `core.current_task`.
+Every record keeps its ID. Known fields map to the new fields; tags and routes become topics (route order becomes the route's `lead`); note arrays become dated log entries; other fields become labelled log entries ("imported field NAME: ..."). Statuses the new kinds do not allow are remapped and the original is logged. One migration record keeps the old core and catalog values verbatim. A purpose or owner over the new limits (600 B and 80 B) is cut to fit in core, named in `navigation_changes` (`purpose_clipped`, `owner_clipped`) and kept whole in that record's log. Before anything is published, every old field is rebuilt from where it was put and compared type-exactly; any difference publishes nothing. The report lists `lossless`, `spill_rate`, `status_remapped`, `navigation_changes`, `over_limit_warnings` and `task_candidates`. Afterwards, create a `task` record if the work has one and set `core.current_task`.
 
 ## Orientation in context
 
@@ -92,7 +94,7 @@ fist-kb --kb /absolute/path/to/project/KnowledgeBase read '{"ids": ["FACT-0001"]
 
 Common keys: `limit` (records, default 25) and `budget` (estimated tokens per page, 600 to 30,000; default 6,000 for orientation, 4,000 otherwise). Estimates are compact UTF-8 JSON bytes divided by 3, not a particular model's tokenizer.
 
-Every result has `ok`, `revision`, `mode`, `results`, `page`, `complete` and `continue`. A read never fails because something is large: a record that does not fit a page is split into fields, and a long value into numbered chunks. When `complete` is false, send `{"continue": TOKEN}` alone for the next page. The token carries the request and the revision; if the KB changed in between, the answer is `revision_changed` and you read again.
+Every result has `ok`, `revision`, `mode`, `results`, `page`, `complete` and `continue`. A read never fails because something is large: a record that does not fit a page is split into a head (`"split": true`) and its fields, and a long value, including an oversized title, into numbered chunks. When `complete` is false, send `{"continue": TOKEN}` alone for the next page. The token carries the request and the revision; if the KB changed in between, the answer is `revision_changed` and you read again.
 
 Search is lexical: try the specific name or configuration and useful alternate wording. A negative result covers only the scope it names; before saying the KB lacks something, search for the specific name or phenomenon, with `"scope": "all"` when older wording matters. Rank, recency and status do not establish authority or truth. Rule titles in orientation are navigation: read the decisions with `ids` before relying on them.
 
@@ -143,7 +145,7 @@ Preserve facts, owner decisions, source claims, inferences, assumptions, recomme
 
 All operations in one call commit together as one revision, or none do. `by` names the writer; the CLI also reads `KB_ACTOR`.
 
-**Revisions.** Additive operations (`new`, `log`, `add`, `source`) need no revision. Replacing operations (`set`, `remove`, `restore`, `status`, `core`) need `expect_revision`, the revision of the read or write result the change is based on, never simply the latest. A target record (or core field) changed after that revision is refused as `stale_target` with what changed; unrelated writes since then do not block.
+**Revisions.** Additive operations (`new`, `log`, `add`, `source`) need no revision. Replacing operations (`set`, `remove`, `restore`, `status`, `core`) need `expect_revision`, the revision of the read or write result the change is based on, never simply the latest. A target record (or core field) changed after that revision is refused as `stale_target`; `written_since` names the writes that changed the record, also when another record was superseded by it; unrelated writes since then do not block.
 
 **Result.** `committed` returns the new `revision`, allocated `ids` (`{"d": "DEC-0002"}`) and one echo per change: short values whole, a span diff of long text, and for replaced values their history number and size. Read the echo and correct a mistake with another write before anything relies on it. `preview: true` returns the same echo with `outcome: "preview"` and a `preview_id`; `{"confirm": PREVIEW_ID, "by": ...}` commits exactly that candidate, or refuses if the KB changed. A `request_id` is bound to its operations, note and writer: repeating the same request returns the first outcome without writing; the same ID with different content is refused.
 
@@ -252,6 +254,7 @@ Errors come as `{"ok": false, "outcome": "not_written", "error": {"code", "messa
 | `already_initialized`, `old_kb_missing`, `old_kb_overlap`, `old_kb_inconsistent`, `old_kb_unsupported` | `init` and `migrate-v07` refusals |
 | `v07_kb_requires_migration` | The selected KB uses the Fist KB 0.3.x layout; [migrate it once](#upgrade-a-kb-from-fist-kb-03x) |
 | `storage_scope_confirmation_required` | Setup needs the user's acceptance of a separate store's evidence boundary |
+| `kb_bound_elsewhere` | Setup or status: the KB folder was moved or copied from the folder it is bound to. Nothing was changed; the owner decides |
 | `invalid_request`, `invocation_failed`, `initialization_failed` | A tool or CLI argument is missing or invalid, or no KB is selected |
 | `viewer_not_installed`, `viewer_unavailable` | `admin viewer refresh` before `install`, or a package without the viewer |
 | `execution_timeout`, `launch_failed`, `invalid_tool_output` | The engine process did not finish or answer; a write may have completed, so read before sending anything again |

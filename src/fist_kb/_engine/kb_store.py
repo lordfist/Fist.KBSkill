@@ -73,6 +73,11 @@ def utf8_len(text: str) -> int:
     return len(text.encode("utf-8"))
 
 
+def clip_utf8(text: str, limit: int) -> str:
+    """The longest start of the text that fits the byte limit without cutting a character."""
+    return text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+
+
 def estimate_tokens(value: Any) -> int:
     # The v07 estimate: compact UTF-8 JSON bytes / 3, rounded up; not a model tokenizer.
     payload = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -221,6 +226,17 @@ class State:
         return {name: len(self.members(name)) for name in sorted(names)}
 
 
+def require_v08(core: dict[str, Any]) -> None:
+    """Name the Fist KB 0.3.x (v07) layout: its other files differ, so loading it would look like damage.
+    The same test as kb_format in fist_kb/api.py, which cannot import this module without a selected KB."""
+    if core.get("schema") != CORE_SCHEMA and "kb_revision" in core and "schema_version" in core:
+        raise KBError("v07_kb_requires_migration", "this KB uses the Fist KB 0.3.x (v07) layout, which this version "
+                      "reads only through a one-time migration",
+                      "An older layout, not damage. With the owner's consent, migrate it into a new, empty folder beside it "
+                      f"({KB_ROOT.name}.v08): 'fist-kb --kb NEW_FOLDER admin migrate-v07 --from THIS_FOLDER --by NAME', "
+                      "or setup mode 'migrate'. The old KB is only read.")
+
+
 def load_state(*, check_hashes: bool = True) -> State:
     try:
         core_bytes = CORE_PATH.read_bytes()
@@ -233,6 +249,7 @@ def load_state(*, check_hashes: bool = True) -> State:
         raise KBError("invalid_encoding", "core.json is not UTF-8") from exc
     if not isinstance(core, dict):
         raise KBError("invalid_state", "core.json must be an object")
+    require_v08(core)
     raw = {}
     for name, path in STATE_FILES.items():
         try:

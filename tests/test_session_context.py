@@ -96,6 +96,7 @@ class SessionContextTests(unittest.TestCase):
         foreign = self.hook()
         self.assertEqual(len(foreign.splitlines()), 1, foreign)
         self.assertIn("Run Fist KB setup", foreign)
+        self.assertIn("replace=true", foreign)
         shutil.rmtree(self.kb)
         missing = self.hook("--project", self.project)
         self.assertEqual(len(missing.splitlines()), 1, missing)

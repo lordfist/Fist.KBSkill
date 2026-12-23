@@ -1,4 +1,4 @@
-"""Local Git exclusions for an explicitly installed project. Never change the index."""
+"""Local Git exclusions for an explicitly installed project, and advice for any other. Never change the index."""
 from __future__ import annotations
 
 import json
@@ -7,20 +7,26 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from typing import Any
+
+from .process import run_captured
+
+GIT_TIMEOUT = 60
+NOTE_TIMEOUT = 5  # For a call made only to give advice.
 
 
 class GitPrivacy:
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, timeout: float = GIT_TIMEOUT):
         self.root = None
         self.exclude = None
+        self.timeout = timeout
         marker = next((p for p in (directory, *directory.parents) if (p / ".git").exists()), None)
         if marker is None:
             return
         if not shutil.which("git"):
             raise ValueError("Install Git or run setup outside this repository so private files can be protected.")
         def git_path(*args: str) -> str:
-            run = subprocess.run(["git", "-C", str(marker), "rev-parse", *args],
-                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8")
+            run = self.git("-C", str(marker), "rev-parse", *args)
             return run.stdout.rstrip("\r\n") if run.returncode == 0 else ""
         root = git_path("--show-toplevel")
         if not root or Path(root).resolve() != marker.resolve():
@@ -31,21 +37,39 @@ class GitPrivacy:
             raise ValueError("Cannot locate this repository's local Git exclusions.")
         self.exclude = Path(target)
 
+    def git(self, *args: str) -> subprocess.CompletedProcess[str]:
+        """Bounded, and without the caller's stdin: for the MCP server that is its protocol pipe."""
+        try:
+            return run_captured(["git", *args], env=None, timeout=self.timeout)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError("Git did not answer in time, so its exclusions could not be checked.") from error
+
     def tracked(self, path: Path) -> bool:
+        return self.listed(path)
+
+    def would_add(self, path: Path) -> bool:
+        """True for a file that `git add` would pick up: in this work tree, not ignored and not yet tracked."""
+        return self.listed(path, "--others", "--exclude-standard")
+
+    def listed(self, path: Path, *options: str) -> bool:
         if self.root is None:
             return False
-        run = subprocess.run(["git", "--literal-pathspecs", "-C", str(self.root), "ls-files", "-z", "--",
-                              path.relative_to(self.root).as_posix()], check=True, stdout=subprocess.PIPE)
+        run = self.git("--literal-pathspecs", "-C", str(self.root), "ls-files", "-z", *options, "--",
+                       path.relative_to(self.root).as_posix())
+        run.check_returncode()
         return bool(run.stdout)
+
+    def pattern(self, path: Path, directory: bool = False) -> str:
+        """The exclusion line for exactly this path."""
+        relative = path.relative_to(self.root).as_posix()
+        if relative == "." or any(c in relative for c in "\r\n"):
+            raise ValueError("Choose a KB subfolder whose path can be represented by a local Git exclusion.")
+        return "/" + re.sub(r"([\\*?\[\] ])", r"\\\1", relative) + ("/" if directory else "")
 
     def update(self, path: Path, *, private: bool = True, directory: bool = False, preview: bool = False) -> None:
         if self.root is None:
             return
-        relative = path.relative_to(self.root).as_posix()
-        if relative == "." or any(c in relative for c in "\r\n"):
-            raise ValueError("Choose a KB subfolder whose path can be represented by a local Git exclusion.")
-        pattern = "/" + re.sub(r"([\\*?\[\] ])", r"\\\1", relative) + ("/" if directory else "")
-        block = ("# Fist KB local exclusion\n" + pattern + "\n").encode()
+        block = ("# Fist KB local exclusion\n" + self.pattern(path, directory) + "\n").encode()
         target = self.exclude
         def content():
             return target.read_bytes() if target.exists() else b""
@@ -80,8 +104,8 @@ class GitPrivacy:
     def require_ignored(self, path: Path) -> None:
         if self.root is None:
             return
-        result = subprocess.run(["git", "-C", str(self.root), "check-ignore", "-q", "--no-index", "--",
-                                 path.relative_to(self.root).as_posix()])
+        result = self.git("-C", str(self.root), "check-ignore", "-q", "--no-index", "--",
+                          path.relative_to(self.root).as_posix())
         if result.returncode:
             raise ValueError(f"Git does not ignore {path.name}. Check overriding .gitignore rules before setup.")
 
@@ -94,9 +118,44 @@ class GitPrivacy:
             self.require_ignored(path / "records.jsonl")
 
 
-def protect_selected_store(project: Path, store: Path) -> None:
+def store_sharing(project: Path) -> bool | None:
+    """Whether a per-project install shares its KB through Git (--share-kb); None without such an install."""
     receipt = project / ".fist-kb" / "install.json"
     if receipt.is_file():
         state = json.loads(receipt.read_text("utf-8"))
         if state.get("format") == 2:
-            GitPrivacy(store.parent).protect_store(store, shared=state["options"].get("share_kb", False))
+            return state["options"].get("share_kb", False)
+    return None
+
+
+def protect_selected_store(project: Path, store: Path) -> None:
+    shared = store_sharing(project)
+    if shared is not None:
+        GitPrivacy(store.parent).protect_store(store, shared=shared)
+
+
+def git_note(project: Path, store: Path, selection: Path) -> dict[str, Any]:
+    """For a setup result: which of the new local files a commit could include, and the lines that would exclude them.
+
+    Setup never changes a user's Git configuration outside a per-project install, so this only informs. It must not
+    fail or hold up setup: no Git, no repository, a timeout or an odd path all mean no note.
+    """
+    lines: dict[str, list[str]] = {}
+    try:
+        targets = [(selection, selection, False)]
+        if not store_sharing(project):
+            targets.append((store / "core.json", store, True))
+        trees = {folder: GitPrivacy(folder, timeout=NOTE_TIMEOUT) for folder in {path.parent for _, path, _ in targets}}
+        for file, path, directory in targets:
+            git = trees[path.parent]
+            if git.would_add(file):
+                lines.setdefault(str(git.exclude), []).append(git.pattern(path, directory))
+    except Exception:  # Advice only, whatever went wrong.
+        return {}
+    if not lines:
+        return {}
+    return {"git_note": {
+        "message": "Git does not ignore these new local files, so a commit could include the project's knowledge or "
+                   "local paths. Setup changed no Git settings. Tell the user, and add the lines to the exclude file "
+                   "only if they want the files kept out of commits.",
+        "add": [{"exclude_file": name, "lines": found} for name, found in lines.items()]}}

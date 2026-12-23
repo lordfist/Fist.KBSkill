@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -85,6 +86,14 @@ class KB:
 
     def state_bytes(self) -> dict[str, bytes]:
         return {name: (self.kb / name).read_bytes() for name in ("core.json", "records.jsonl", "journal.jsonl", "sources.json")}
+
+    def import_records(self, rows: list[dict]) -> None:
+        """Simulate migrated records, which may exceed the limits: write them directly and recommit the hash."""
+        records = "".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in rows).encode()
+        (self.kb / "records.jsonl").write_bytes(records)
+        core = json.loads((self.kb / "core.json").read_text(encoding="utf-8"))
+        core["state_files"]["records"] = hashlib.sha256(records).hexdigest().upper()
+        (self.kb / "core.json").write_text(json.dumps(core, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     def all_parts(self, request: dict) -> list[dict]:
         parts, result = [], self.read(request)
@@ -225,15 +234,8 @@ class ReadsNeverFailTest(unittest.TestCase):
         kb = KB(self)
         kb.write({"changes": [new("observed_fact", "Big", "s" * 2900, ref="f", evidence="e" * 1900, limits="l" * 1900)]
                   + [{"log": {"id": "$f", "text": f"note {n} " + "n" * 3000}} for n in range(30)]})
-        # Simulate a migrated record far over the limits: write it directly and recommit the hashes.
-        export = kb.cli("admin", "export")
-        huge = {**export["records"][0], "id": "FACT-0002", "statement": "H" * 100_000 + "END"}
-        rows = export["records"] + [huge]
-        records = "".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in rows).encode()
-        (kb.kb / "records.jsonl").write_bytes(records)
-        core = json.loads((kb.kb / "core.json").read_text(encoding="utf-8"))
-        core["state_files"]["records"] = hashlib.sha256(records).hexdigest().upper()
-        (kb.kb / "core.json").write_text(json.dumps(core, indent=2) + "\n", encoding="utf-8")
+        rows = kb.cli("admin", "export")["records"]
+        kb.import_records([*rows, {**rows[0], "id": "FACT-0002", "statement": "H" * 100_000 + "END"}])
         self.assertTrue(kb.cli("admin", "validate")["ok"])
         self.assertTrue(any("over limit" in w for w in kb.cli("admin", "validate")["warnings"]))
         for budget in (600, 4000):
@@ -249,6 +251,50 @@ class ReadsNeverFailTest(unittest.TestCase):
                         entries.setdefault(part["log"], []).append(part.get("text", ""))
                 self.assertEqual(len(entries), 30)
                 self.assertTrue(all("".join(chunks).endswith("n" * 3000) for chunks in entries.values()))
+
+    @staticmethod
+    def rebuilt(parts: list[dict]) -> dict:
+        """One record from its split parts, the way a reader joins them."""
+        record, texts, jsons = {}, {}, {}
+        for part in parts:
+            if part.get("split"):
+                record.update({key: value for key, value in part.items() if key not in {"split", "field_index"}})
+            elif "field" in part and "value" in part:
+                record[part["field"]] = part["value"]
+            elif "field" in part:
+                (texts if "text" in part else jsons).setdefault(part["field"], []).append(part.get("text", part.get("json")))
+        record.update({field: "".join(chunks) for field, chunks in texts.items()})
+        record.update({field: json.loads("".join(chunks))["value"] for field, chunks in jsons.items()})
+        return record
+
+    def test_a_head_always_fits_and_a_split_record_can_be_rebuilt(self):
+        kb = KB(self)
+        kb.write({"changes": [new("observed_fact", "Full title " + "t" * 189, "s" * 1500, evidence="e" * 700,
+                                  limits="l", applicability="a", action="b", topics=["one", "two"],
+                                  resolution={"note": "n"})]})
+        rows = kb.cli("admin", "export")["records"]
+        long_title = "Naslov čćž " + "č" * 989
+        kb.import_records([*rows, {**rows[0], "id": "FACT-0002", "title": long_title}])
+        for rid, title in (("FACT-0001", rows[0]["title"]), ("FACT-0002", long_title)):
+            with self.subTest(rid=rid):
+                parts = kb.all_parts({"ids": [rid], "budget": 600})
+                self.assertTrue(all(len(json.dumps(part, ensure_ascii=False).encode()) <= 600 for part in parts))
+                record = self.rebuilt(parts)
+                stored = {**rows[0], "id": rid, "title": title}
+                stored.pop("created_rev")  # Reads never show it.
+                self.assertEqual(record, stored)
+        for request in ({"kinds": ["observed_fact"]}, {"query": "naslov"}, {"topic": "one"}):
+            self.assertTrue(kb.all_parts({**request, "budget": 600}))
+
+    def test_a_quote_is_clipped_by_bytes_and_only_when_text_is_removed(self):
+        kb = KB(self)
+        quotes = ["č" * 1000, "a" + "č" * 800, "č" * 750, "short"]
+        kb.write({"changes": [new("owner_decision", "Quote", "A long quote.", quote=quote) for quote in quotes]})
+        shown = [kb.read({"ids": [f"DEC-{n:04d}"]})["results"][0] for n in range(1, 5)]
+        self.assertEqual([part["quote"] for part in shown],
+                         ["č" * 750 + "…", "a" + "č" * 749 + "…", quotes[2], quotes[3]])
+        self.assertEqual([part.get("clipped") for part in shown], [["quote"], ["quote"], None, None])
+        self.assertEqual(kb.read({"ids": ["DEC-0001"], "fields": ["quote"]})["results"][0]["quote"], quotes[0])
 
 
 class RevisionSafetyTest(unittest.TestCase):
@@ -267,6 +313,14 @@ class RevisionSafetyTest(unittest.TestCase):
                           "expect_revision": based})
         self.assertEqual(stale["error"]["code"], "stale_target")
         self.assertEqual(stale["error"]["written_since"][0]["rev"], based + 1)
+        # Superseding FACT-0005 by FACT-0004 also updates FACT-0004, without an operation of its own.
+        kb.write({"changes": [{"status": {"id": "FACT-0005", "status": "superseded", "by": "FACT-0004"}}],
+                  "note": "FACT-0004 replaces it"})
+        indirect = kb.write({"changes": [{"set": {"id": "FACT-0004", "fields": {"title": "my stale edit"}}}],
+                             "expect_revision": based})
+        self.assertEqual(indirect["error"]["code"], "stale_target")
+        self.assertEqual([(entry["rev"], entry["note"]) for entry in indirect["error"]["written_since"]],
+                         [(based + 2, "FACT-0004 replaces it")])
         unrelated = kb.write({"changes": [{"set": {"id": "FACT-0003", "fields": {"title": "fine"}}}],
                               "expect_revision": based})
         self.assertEqual(unrelated["outcome"], "committed")
@@ -476,6 +530,36 @@ class MigrationTest(unittest.TestCase):
                                        {"core": {"current_task": "$t"}}]})
         self.assertEqual(result["outcome"], "committed", result)
 
+    def test_a_long_non_ascii_purpose_and_owner_are_cut_to_fit_and_kept_whole_in_the_log(self):
+        kb = KB(self, init=False)
+        experiment = {"purpose": "Čuvanje znanja o obradi računa. " + "č" * 500, "owner": "Љ" * 60}
+        old = v07_kb(kb.root.parent / "old5" / "KnowledgeBase", [], {"kb_revision": 1, "experiment": experiment},
+                     {"sources": []})
+        result = kb.cli("admin", "migrate-v07", "--from", str(old), "--by", "test")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["report"]["navigation_changes"], {"purpose_clipped": True, "owner_clipped": True})
+        export = kb.cli("admin", "export")
+        for key, limit in (("purpose", 600), ("owner", 80)):
+            stored = export["core"][key]
+            self.assertTrue(stored.endswith("…") and experiment[key].startswith(stored[:-1]), stored)
+            self.assertIn(limit - len(stored.encode()), (0, 1), "as much as fits")
+        label = "imported core experiment: "
+        logged = [entry["text"] for entry in export["journal"] if entry["type"] == "log" and entry["text"].startswith(label)]
+        self.assertEqual([json.loads(text[len(label):]) for text in logged], [experiment])
+
+    def test_every_command_names_the_old_layout_instead_of_damage(self):
+        kb = KB(self, init=False)
+        kb.kb.rmdir()
+        v07_kb(kb.kb, [], {"schema_version": 1, "kb_revision": 1}, {"sources": []})
+        before = {path.name: path.read_bytes() for path in kb.kb.iterdir()}
+        written = kb.write({"changes": [new("observed_fact", "A", "a")]})
+        self.assertEqual(written["outcome"], "not_written")
+        self.assertIn("migrate-v07", written["next"])
+        results = [written, kb.read(), *(kb.cli("admin", name) for name in ("validate", "export", "recover")),
+                   kb.cli("prepare", "verify", "SRC-0001"), kb.cli("guest", "info")["result"]]
+        self.assertEqual({result["error"]["code"] for result in results}, {"v07_kb_requires_migration"})
+        self.assertEqual({path.name: path.read_bytes() for path in kb.kb.iterdir()}, before)
+
     def test_lossless_check_blocks_publication(self):
         kb = KB(self, init=False)
         records = [{"id": "Q-0001", "kind": "open_question", "status": "open", "statement": "Which one?",
@@ -621,6 +705,17 @@ class LineageAndRankingTest(unittest.TestCase):
         results = kb.read({"query": "build method"})["results"]
         self.assertEqual([part["id"] for part in results], ["REC-0001", "FACT-0001"])
 
+    def test_word_forms_use_the_boundaries_of_whole_words(self):
+        kb = KB(self)
+        kb.write({"changes": [new("observed_fact", "Reader", "Semicolons separate the columns.", topics=["csv_import"]),
+                              new("observed_fact", "Nightly job", "The job name is re-import.", topics=["jobs"]),
+                              new("observed_fact", "Version tag", "Tagged as import2.", topics=["tags"])]})
+        for query in ("import", "importing", "imports"):
+            with self.subTest(query=query):
+                found = [part["id"] for part in kb.read({"query": query})["results"]]
+                self.assertEqual(found[:2], ["FACT-0001", "FACT-0002"], "the topic outranks the statement")
+        self.assertEqual(kb.read({"query": "importing"})["matches"], 2)
+
     def test_many_matching_log_entries_do_not_swamp(self):
         kb = KB(self)
         kb.write({"changes": [new("observed_fact", "Phase log", "Daily notes.", ref="p"),
@@ -669,6 +764,22 @@ class GuestTest(unittest.TestCase):
 
 
 class DiagnosticRegressionTests(unittest.TestCase):
+    def test_true_and_false_are_not_numbers(self):
+        kb = KB(self)
+        kb.write({"changes": [new("observed_fact", "Fact", "One")]})
+        kb.write({"changes": [{"set": {"id": "FACT-0001", "fields": {"title": "Changed"}}}]})
+        before = kb.state_bytes()
+        for request in ({"kinds": ["observed_fact"], "limit": True}, {"ids": ["FACT-0001"], "log": True},
+                        {"ids": ["FACT-0001"], "log": {"from": True}}, {"ids": ["FACT-0001"], "log": {"to": False}},
+                        {"changes_since": True}, {"changes_since": False}, {"budget": True}):
+            with self.subTest(request=request):
+                self.assertEqual(kb.read(request).get("error", {}).get("code"), "request_invalid")
+        change = {"log": {"id": "FACT-0001", "text": "x"}}
+        self.assertEqual(kb.write({"changes": [change], "expect_revision": True})["error"]["code"], "request_invalid")
+        restore = {"restore": {"id": "FACT-0001", "history": True}}
+        self.assertEqual(kb.write({"changes": [restore], "expect_revision": 3})["error"]["code"], "history_unknown")
+        self.assertEqual(kb.state_bytes(), before)
+
     def test_log_origin_paging_retains_metadata(self):
         kb = KB(self)
         kb.write({"changes": [new("task", "Task", "Synthetic", ref="t"),
@@ -806,6 +917,13 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(undocumented, [])
         self.assertIn(f"at most {schema['limits']['statement']:,} B", text)
         self.assertIn(f"at most {schema['limits']['log_text']:,} B", text)
+
+    def test_the_source_distribution_carries_what_the_readme_links_to(self):
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        included = [name.strip("/") for name in project["tool"]["hatch"]["build"]["targets"]["sdist"]["include"]]
+        links = re.findall(r"\]\((?!\w+:|#)([^)#\s]+)", (ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertIn("VALIDATION.md", links)
+        self.assertEqual([link for link in links if link not in included and link.split("/")[0] not in included], [])
 
 
 if __name__ == "__main__":

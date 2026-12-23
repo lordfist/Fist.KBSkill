@@ -84,6 +84,7 @@ def _read(request: Any) -> dict[str, Any]:
 
 
 def check_request(request: dict[str, Any]) -> None:
+    """Refuse a malformed request. Numbers are checked with type(): in Python true and false are also ints."""
     unknown = sorted(set(request) - READ_KEYS)
     if unknown:
         raise KBError("request_invalid", f"unknown read keys: {', '.join(unknown)}",
@@ -96,15 +97,15 @@ def check_request(request: dict[str, Any]) -> None:
         if key in request and (not isinstance(request[key], str) or not request[key].strip()):
             raise KBError("request_invalid", f"{key} must be nonempty text")
     budget = request.get("budget", DEFAULT_BUDGET)
-    if not isinstance(budget, int) or not MIN_BUDGET <= budget <= MAX_BUDGET:
+    if type(budget) is not int or not MIN_BUDGET <= budget <= MAX_BUDGET:
         raise KBError("request_invalid", f"budget must be an integer from {MIN_BUDGET} to {MAX_BUDGET}",
                       "Omit it for the default page of about 4,000 estimated tokens.")
     limit = request.get("limit", DEFAULT_LIMIT)
-    if not isinstance(limit, int) or not 1 <= limit <= MAX_LIMIT:
+    if type(limit) is not int or not 1 <= limit <= MAX_LIMIT:
         raise KBError("request_invalid", f"limit must be an integer from 1 to {MAX_LIMIT}")
     log = request.get("log")
-    if log is not None and not (log == "all" or (isinstance(log, int) and log >= 0) or (
-            isinstance(log, dict) and set(log) <= {"from", "to"} and all(isinstance(v, int) for v in log.values()))):
+    if log is not None and not (log == "all" or (type(log) is int and log >= 0) or (
+            isinstance(log, dict) and set(log) <= {"from", "to"} and all(type(v) is int for v in log.values()))):
         raise KBError("request_invalid", "log is a count of newest entries, \"all\" or {\"from\": n, \"to\": m}")
     history = request.get("history")
     if history is not None and not isinstance(history, bool) and not (
@@ -113,7 +114,7 @@ def check_request(request: dict[str, Any]) -> None:
     if request.get("scope", "current") not in {"current", "all"}:
         raise KBError("request_invalid", "scope is \"current\" (fields and log) or \"all\" (also history)")
     since = request.get("changes_since")
-    if since is not None and (not isinstance(since, int) or since < 0):
+    if since is not None and (type(since) is not int or since < 0):
         raise KBError("request_invalid", "changes_since is a revision number")
     for kind in request.get("kinds", []):
         if kind not in KINDS:
@@ -303,7 +304,7 @@ def view(state: store.State, row: dict[str, Any], request: dict[str, Any]) -> di
             continue
         value = row[key]
         if key == "quote" and not (fields and "quote" in fields) and utf8_len(value) > LIMITS["quote_view"]:
-            value = value[:LIMITS["quote_view"]] + "…"
+            value = store.clip_utf8(value, LIMITS["quote_view"]) + "…"
             clipped.append("quote")
         result[key] = value
     if fields:
@@ -357,14 +358,18 @@ def split_part(part: dict[str, Any], capacity: int) -> list[dict[str, Any]]:
     if estimate_tokens(part) + 1 <= capacity:
         return [part]
     if "kind" in part and "id" in part and "title" in part:
+        # The head is never split again: a title too long for it (possible after migration) follows as a field, and
+        # an index too long for it as its own part.
         head = {key: part[key] for key in ("id", "kind", "status", "title") if key in part}
-        head["field_index"] = {key: utf8_len(json.dumps(value, ensure_ascii=False))
-                               for key, value in part.items() if key not in head}
-        head["split"] = True
-        pieces = split_part(head, capacity) if estimate_tokens(head) + 1 > capacity else [head]
-        for key, value in part.items():
-            if key not in {"id", "kind", "status", "title"}:
-                pieces.extend(split_part({"id": part["id"], "field": key, "value": value}, capacity))
+        if estimate_tokens({**head, "split": True}) + 1 > capacity:
+            del head["title"]
+        fields = {key: value for key, value in part.items() if key not in head}
+        index = {"field_index": {key: utf8_len(json.dumps(value, ensure_ascii=False)) for key, value in fields.items()}}
+        pieces = [{**head, **index, "split": True}]
+        if estimate_tokens(pieces[0]) + 1 > capacity:
+            pieces = [{**head, "split": True}, *split_part({"id": part["id"], **index}, capacity)]
+        for key, value in fields.items():
+            pieces.extend(split_part({"id": part["id"], "field": key, "value": value}, capacity))
         return pieces
     label = {key: part[key] for key in ("id", "field", "log", "history") if key in part}
     if "log" in part and "origin" in part:
@@ -395,7 +400,8 @@ def text_blob(value: Any) -> str:
     return value.casefold() if isinstance(value, str) else json.dumps(value, ensure_ascii=False).casefold()
 
 
-# One common inflection, longest first; the remaining form keeps at least four letters (from v07).
+# One common inflection, longest first; the remaining form keeps at least four letters (from v07). Word boundaries are
+# those of whole_word and word_start: _ and - separate words, so "importing" finds csv_import as "import" does.
 WORD_FORM_SUFFIXES = ("ings", "ions", "ing", "ion", "ies", "ied", "ed", "en", "es", "s")
 FULL_MATCH, WORD_START_MATCH, INSIDE_WORD_MATCH = 1.0, 2 / 3, 1 / 3
 
@@ -405,7 +411,7 @@ def word_form(term: str) -> re.Pattern[str] | None:
     if term.isalpha():
         for suffix in WORD_FORM_SUFFIXES:
             if term.endswith(suffix) and len(term) - len(suffix) >= 4:
-                return re.compile(r"(?<![\w-])" + re.escape(term[:-len(suffix)]) + r"[^\W\d_]*(?![\w-])")
+                return re.compile(r"(?<![^\W_])" + re.escape(term[:-len(suffix)]) + r"[^\W\d_]*(?![^\W_])")
     return None
 
 
