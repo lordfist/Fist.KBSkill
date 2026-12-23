@@ -1308,7 +1308,7 @@ def validate_source_path(path: Path) -> Path:
     if not resolved.is_file():
         raise PrepareError(f"source is not a regular file: {path}")
     if not store.within(resolved, EXPERIMENT_ROOT) or store.within(resolved, KB_ROOT):
-        raise PrepareError(f"source must be inside the experiment root and outside KnowledgeBase: {path}")
+        raise PrepareError(f"source must be inside the project folder and outside the KB folder: {path}")
     return resolved
 
 

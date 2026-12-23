@@ -33,7 +33,7 @@ def git_blob(root: Path, commit: str, path: str) -> tuple[bytes, str]:
             or any(part in {"", ".", ".."} for part in path.split("/"))
             or PurePosixPath(path).parts[0].casefold() in {".git", "knowledgebase"}
             or not _inside(root / path, root)):
-        raise VersionError("Git source path must stay inside the experiment corpus")
+        raise VersionError("Git source path must stay inside the project, outside .git and the KB folder")
     git_dir = root / ".git"
     if not git_dir.is_dir() or git_dir.resolve() != root.resolve() / ".git":
         raise VersionError("Git history requires a local .git directory in the exact root")

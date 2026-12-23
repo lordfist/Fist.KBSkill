@@ -155,7 +155,8 @@ def short_form(request: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
         allowed, needed = (["id", "log"], ["id", "log"]) if word == "log" else (["id", *SHORT_UPDATE, "log"], ["id"])
     for key in given:
         if key not in allowed:
-            raise refuse(f"do={word} takes no {shown(key)}", surplus_hint(word, key, allowed))
+            kind_of = store.PREFIX_KIND.get(str(given.get("id")).split("-")[0])
+            raise refuse(f"do={word} takes no {shown(key)}", surplus_hint(word, key, allowed, kind_of))
     values: dict[str, Any] = {}
     for key, value in given.items():
         plain_list = key != "current_task" and FIELD_TYPES.get(key) in LIST_TYPES
@@ -169,6 +170,7 @@ def short_form(request: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
             raise refuse(f"{key} is {'empty' if text and not str(value or '').strip() else shown(value)}",
                          "With kind=task, current_task is the word new; otherwise leave it out." if key == "current_task" and word == "new" else
                          "The word none clears the current task; leave current_task out to keep it." if key == "current_task" else
+                         "Leave that word out of the list." if len(items) > 1 else
                          f"{key} is one plain text{example}." if key in needed or not (text or value == []) else
                          f"Leave {key} out when it does not apply.", "value_invalid")
         if plain_list and any(item[0] in "[{\"'" for item in items):
@@ -218,8 +220,8 @@ def short_form(request: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
     return {**result, "changes": changes}, current
 
 
-def surplus_hint(word: str, key: str, allowed: list[str]) -> str:
-    """Where an argument belongs that a word of the short form does not take."""
+def surplus_hint(word: str, key: str, allowed: list[str], kind: str | None) -> str:
+    """Where an argument belongs that a word of the short form does not take; kind is that of the record named by id."""
     takes = f"do={word} takes: {', '.join(allowed)}."
     if word == "new":
         if key == "id":
@@ -239,6 +241,8 @@ def surplus_hint(word: str, key: str, allowed: list[str]) -> str:
         return f"log only adds a note. To change {key} use do=update; it takes the note too, as log."
     if key == "text":
         return "The note is given as log."
+    if key in FIELD_TYPES and kind and key not in store.kind_fields(kind):
+        return f"The kind {kind} has no {key}. It has: {', '.join(store.kind_fields(kind))}."
     if FIELD_TYPES.get(key) in LIST_TYPES:
         return "A list is changed with changes, which adds without replacing: " \
             f"{{\"changes\": [{{\"add\": {{\"id\": \"ID\", \"field\": \"{key}\", \"items\": [\"...\"]}}}}]}}."
@@ -975,7 +979,8 @@ class Builder:
             if value is not None:
                 task = self.record(value, index)
                 if task["kind"] != "task":
-                    raise KBError("value_invalid", f"change {index}: current_task must be a task record", change=index)
+                    raise KBError("value_invalid", f"change {index}: current_task must be a task record",
+                                  "Give the ID of a task, such as TASK-0001.", change=index)
                 value = task["id"]
             self.core_set("current_task", value, index)
         elif key in {"pin", "unpin"}:

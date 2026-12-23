@@ -1464,6 +1464,8 @@ class ShortFormTest(unittest.TestCase):
             with self.subTest(request=request):
                 self.refused(kb, "request_invalid", hint, **request)
         self.refused(kb, "kind_invalid", "mean observed_fact", do="new", kind="fact", title="x", statement="y")
+        self.refused(kb, "request_invalid", "^The kind task has no evidence. It has: .*step", do="update", id="TASK-0001",
+                     expect_revision=2, evidence="x")
         for field in ("topics", "related", "sources", "rules"):  # following the hint must not replace a stored list
             hint = self.refused(kb, "request_invalid", "adds without", do="update", id="TASK-0001", expect_revision=2, **{field: "x"})["hint"]
             self.assertIn(f'{{"add": {{"id": "ID", "field": "{field}"', hint)
@@ -1505,7 +1507,7 @@ class ShortFormTest(unittest.TestCase):
             for key, hint in (("by", "agent name"), ("note", "Leave note out"), ("request_id", "Leave request_id out")):
                 self.refused(kb, "value_invalid", hint, **{"do": "log", "id": "TASK-0001", "log": "x", key: value})
         self.refused(kb, "value_invalid", "Leave topics out", do="new", kind="task", title="x", statement="y", topics="none")
-        self.refused(kb, "value_invalid", "Leave topics out", do="new", kind="task", title="x", statement="y", topics="a, null")
+        self.refused(kb, "value_invalid", "out of the list", do="new", kind="task", title="x", statement="y", topics="a, null")
 
     def test_only_the_current_task_hands_over(self):
         kb = self.filled()
@@ -1529,9 +1531,10 @@ class ShortFormTest(unittest.TestCase):
             self.assertNotRegex(json.dumps(error), r"\b2 *(?:is the|\.)|to 2\b", "the newest revision is not given away")
         logged = self.committed(kb, do="log", id="TASK-0001", log="My own note")
         self.assertEqual(logged["previous_revisions"], {"TASK-0001": 2})
-        self.committed(kb, do="update", id="TASK-0001", step="second", expect_revision=2)  # A log replaced nothing.
+        own = self.committed(kb, do="update", id="TASK-0001", step="second", expect_revision=2)  # A log replaced nothing.
+        self.committed(kb, do="update", id="TASK-0001", next="own answer", expect_revision=own["revision"], preview=False)
         error = self.refused(kb, "stale_target", "Read the record again", do="update", id="TASK-0001", step="third", expect_revision=2)
-        self.assertEqual([entry["rev"] for entry in error["written_since"]], [4])
+        self.assertEqual([entry["rev"] for entry in error["written_since"]], [4, 5])
         self.refused(kb, "stale_target", "Read again", do="new", kind="task", title="x", statement="y", current_task="new",
                      expect_revision=1)
 

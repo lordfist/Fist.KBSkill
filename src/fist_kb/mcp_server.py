@@ -8,8 +8,9 @@ from pathlib import Path
 from typing import Annotated, Any, Callable
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import BeforeValidator
+from pydantic import BeforeValidator, ValidationError
 
 from .api import KnowledgeBase
 from .runtime import verify_package
@@ -46,11 +47,20 @@ class Server(FastMCP):
         return tools
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
-        """An argument the tool does not have shows that something else was meant, so it is never dropped."""
+        """An argument the tool does not have shows that something else was meant, so it is never dropped. One that is
+        null counts as left out: some hosts send that for every argument they do not use."""
+        arguments = {key: value for key, value in arguments.items() if value is not None}
         known = {tool.name: tool.inputSchema["properties"] for tool in await self.list_tools()}.get(name)
         extra = sorted(set(arguments) - set(known)) if known is not None else []
+        refused = {"ok": False, **({"outcome": "not_written"} if name == "kb_write" else {})}
         if not extra:
-            return await super().call_tool(name, arguments)
+            try:
+                return await super().call_tool(name, arguments)
+            except ToolError as exc:
+                if not isinstance(exc.__cause__, ValidationError):
+                    raise
+                problems = [f"{'.'.join(map(str, item['loc']))}: {item['msg']}" for item in exc.__cause__.errors()[:5]]
+                return answer({**refused, "error": {"code": "invalid_request", "message": "; ".join(problems)}})
         inside = {key: arguments[key] for key in arguments if key not in ("project", "request")}
         if name == "kb_write" and "do" in inside and "request" not in arguments and not {"changes", "confirm"} & set(extra):
             # The engine refuses it as well, and says where it belongs.
@@ -66,8 +76,7 @@ class Server(FastMCP):
                 "\"...\"}."
         else:
             message += f" It takes: {', '.join(known)}."
-        return answer({"ok": False, **({"outcome": "not_written"} if name == "kb_write" else {}),
-                       "error": {"code": "invalid_request", "message": message}})
+        return answer({**refused, "error": {"code": "invalid_request", "message": message}})
 
 
 def answer(value: dict[str, Any]) -> CallToolResult:
@@ -76,10 +85,13 @@ def answer(value: dict[str, Any]) -> CallToolResult:
 
 
 def with_request(value: dict[str, Any]) -> dict[str, Any]:
-    """The engine's advice shows whole requests; this tool takes them in the argument request."""
+    """The engine's advice shows whole requests; this tool takes them in the argument request, with the writer's name."""
+    def shape(text: str) -> str:
+        by = "" if '"by": "<your name>"' in text else '"by": "<your name>", '
+        return text.replace('{"changes": ', f'request={{{by}"changes": ').replace('{"confirm": ', f'request={{{by}"confirm": ')
+
     def named(part: dict[str, Any]) -> dict[str, Any]:
-        return {key: text.replace('{"changes": ', 'request={"changes": ').replace('{"confirm": ', 'request={"confirm": ')
-                if key in ("next", "hint") and isinstance(text, str) else text for key, text in part.items()}
+        return {key: shape(text) if key in ("next", "hint") and isinstance(text, str) else text for key, text in part.items()}
 
     return {**named(value), **({"error": named(value["error"])} if isinstance(value.get("error"), dict) else {})}
 
@@ -203,7 +215,7 @@ def create_server(root: str | Path | None = None) -> FastMCP:
         do=new: kind (observed_fact, inference, recommendation, assumption, owner_decision, open_question,
         source_claim, task), title, statement, that kind's fields, topics and related as "a, b", origin_type,
         origin_by, origin_at; for a new current task also current_task=new and expect_revision.
-        expect_revision is the revision of the answer where you last read what you replace.
+        expect_revision is the revision of the answer where you last read what you replace, or of your last update of it.
         Several records, lists or other fields of a record, supersession, sources, preview confirmation: request =
         {"changes": [...], "by": NAME, "expect_revision"?} alone (shapes: fist-kb skill). Read the echo; on outcome
         uncertain, check before any resend."""

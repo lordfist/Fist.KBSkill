@@ -168,8 +168,11 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                                        ({"changes": [{"log": {"id": "TASK-0001", "text": "x"}}]}, 'inside request, with everything'),
                                        ({"confirm": "P3-0123456789ABCDEF"}, 'request={\\"confirm\\": PREVIEW_ID'),
                                        ({"do": "new", "kind": "task", "title": "x", "statement": "y", "options": "a"}, "use changes with"),
-                                       ({"do": "update", "id": "TASK-0001", "topics": "x"}, 'request={\\"changes\\": [{\\"add'),
+                                       ({"do": "update", "id": "TASK-0001", "topics": "x"}, 'request={\\"by\\": \\"<your name>\\", \\"changes\\": [{\\"add'),
                                        ({"do": "log", "id": "TASK-0001", "log": "null"}, "log is one plain text"),
+                                       ({"do": "log", "id": "TASK-0001", "log": "x", "text": "y", "next": None, "request": None},
+                                        "The note is given as log"),
+                                       ({"do": "log", "id": "TASK-0001", "log": 5}, "log: Input should be a valid string"),
                                        ({"do": "log", "id": "TASK-0001", "log": "x", "request": {"changes": []}}, "stands alone"),
                                        ({"do": "log", "id": "TASK-0001", "log": ""}, "log is empty"),
                                        ({}, "do is log, update or new")):
@@ -182,7 +185,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(refused.isError)
                 self.assertIn(message, refused.content[0].text)
             preview = await session.call_tool("kb_write", {"by": "MCP example", "do": "log", "id": "TASK-0001", "log": "x", "preview": True})
-            self.assertIn('request={"confirm": "P3-', preview.structuredContent["next"])
+            self.assertIn('request={"by": "<your name>", "confirm": "P3-', preview.structuredContent["next"])
             self.assertEqual(before, self.canonical())
             listed = await session.call_tool("kb_write", {"by": "MCP example", "do": "new", "kind": "observed_fact", "title": "Fact",
                 "statement": "Synthetic", "topics": ["imports", "tests"], "related": "TASK-0001"})
