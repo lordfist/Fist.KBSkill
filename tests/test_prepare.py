@@ -18,16 +18,34 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_engine import KB, temporary_parent  # noqa: E402
+from test_engine import KB, PACKAGE, temporary_parent  # noqa: E402
 
 # The engine binds its KB folder on import. The parsers used here never touch it, so this one does not exist.
 with patch.dict(os.environ, {"FIST_KB_ROOT": str(temporary_parent() / "no-such-kb" / "KnowledgeBase")}):
     from fist_kb._engine import prepare
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+MATH = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 UUIDS = ("01890a5d-ac96-774b-bcce-b302099a8057", "00000000-0000-0000-0000-000000000000",
          "123E4567-E89B-12D3-C456-426614174000")
+
+
+def alternatives(choice: str, fallback: str) -> str:
+    return f"<mc:AlternateContent><mc:Choice>{choice}</mc:Choice><mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"
+
+
+def control(content: str) -> str:
+    return f'<w:sdt><w:sdtPr><w:alias w:val="Field"/></w:sdtPr><w:sdtContent>{content}</w:sdtContent></w:sdt>'
+
+
+def table(*rows: str) -> str:
+    return f"<w:tbl>{''.join(rows)}</w:tbl>"
+
+
+def table_row(*cells: str) -> str:
+    return "<w:tr>" + "".join(cell if cell.startswith("<w:sdt>") else f"<w:tc>{cell}</w:tc>" for cell in cells) + "</w:tr>"
 
 
 def paragraph(text: str, style: str = "", extra: str = "") -> str:
@@ -38,7 +56,8 @@ def paragraph(text: str, style: str = "", extra: str = "") -> str:
 def docx(path: Path, body: str, **parts: str) -> Path:
     """A minimal DOCX; other parts by name, such as header1 or media (stored as given)."""
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("word/document.xml", f'<w:document xmlns:w="{W}" xmlns:mc="{MC}"><w:body>{body}</w:body></w:document>')
+        archive.writestr("word/document.xml", f'<w:document xmlns:w="{W}" xmlns:wp="{WP}" xmlns:m="{MATH}" xmlns:mc="{MC}">'
+                                              f"<w:body>{body}</w:body></w:document>")
         for name, content in parts.items():
             archive.writestr("word/media/image1.png" if name == "media" else f"word/{name}.xml", content)
     return path
@@ -80,7 +99,7 @@ class ParserTest(unittest.TestCase):
 class RedactionTest(ParserTest):
     def test_labels_are_redacted_and_counted_once(self):
         body = (paragraph("Contact ana@example.org", "Heading1") + paragraph("Call her first.")
-                + f"<w:tbl><w:tr><w:tc>{paragraph('Phone')}</w:tc></w:tr></w:tbl>")
+                + table(table_row(paragraph("Phone"))))
         rows, _, counts = self.parse(docx(self.folder / "note.docx", body))
         self.assertNotIn("ana@", json.dumps(rows))
         self.assertEqual([row.get("heading") or row["data"]["heading"] for row in rows], ["Contact [REDACTED_EMAIL]"] * 2)
@@ -90,11 +109,11 @@ class RedactionTest(ParserTest):
         tables = [self.parse(self.folder / "stock.csv", f"{header};amount\n7;1\n8;2\n".encode()),
                   self.parse(ods(self.folder / "stock.ods", ods_row(header, "amount") + ods_row("7", "1") + ods_row("8", "2")))]
         for rows, _, counts in tables:
-            table = rows[0]["data"]
-            self.assertEqual(table["headers"], ["[REDACTED_EMAIL]", "amount"])
-            self.assertEqual([column["name"] for column in table["columns"]], table["headers"])
-            self.assertEqual([column["sensitive_name"] for column in table["columns"]], [True, False])
-            self.assertNotIn("numeric_summary", table["columns"][0])
+            data = rows[0]["data"]
+            self.assertEqual(data["headers"], ["[REDACTED_EMAIL]", "amount"])
+            self.assertEqual([column["name"] for column in data["columns"]], data["headers"])
+            self.assertEqual([column["sensitive_name"] for column in data["columns"]], [True, False])
+            self.assertNotIn("numeric_summary", data["columns"][0])
             self.assertEqual(counts, {"email": 1})
 
     def test_values_found_and_left_alone(self):
@@ -185,7 +204,7 @@ class TextTest(ParserTest):
 
 class ArchiveTest(ParserTest):
     def test_repeated_ods_rows_weigh_as_if_written_out(self):
-        def table(name: str, repeated: bool) -> tuple[dict, dict, collections.Counter]:
+        def summary(name: str, repeated: bool) -> tuple[dict, dict, collections.Counter]:
             rows = ""
             for cells, count, formula in ((("10", "note"), 3, ""), (("2.5", "ana@example.org"), 4, "of:=1"), (("", "x"), 5, "")):
                 rows += ods_row(*cells, repeat=count, formula=formula) if repeated \
@@ -193,8 +212,8 @@ class ArchiveTest(ParserTest):
             result, coverage, counts = self.parse(ods(self.folder / name, rows))
             return result[0]["data"], coverage["logical_rows"], counts
 
-        repeated = table("repeated.ods", True)
-        self.assertEqual(repeated, table("written.ods", False))
+        repeated = summary("repeated.ods", True)
+        self.assertEqual(repeated, summary("written.ods", False))
         data = repeated[0]
         self.assertEqual(data["headers"], ["10", "note"], "the first of the repeated header rows")
         self.assertEqual((data["material_data_rows"], data["formula_cell_count"]), (11, 8))
@@ -205,6 +224,21 @@ class ArchiveTest(ParserTest):
         # Weighed, never expanded: ten million equal rows are as quick as one.
         rows, _, _ = self.parse(ods(self.folder / "many.ods", ods_row("n") + ods_row("2", repeat=10_000_000)))
         self.assertEqual(rows[0]["data"]["columns"][0]["numeric_summary"]["sum"], 20_000_000)
+
+    def test_ods_rows_inside_groups_are_read_in_order(self):
+        def group(name: str, rows: str) -> str:
+            return f"<table:{name}>{rows}</table:{name}>"
+
+        rows = [ods_row("name", "amount"), ods_row("a", "1"), ods_row("b", "2", repeat=2), ods_row("", "3")]
+        nested = "x</text:p><table:table><table:table-row><table:table-cell><text:p>inner</text:p></table:table-cell>" \
+                 "</table:table-row></table:table><text:p>"
+        grouped = group("table-header-rows", rows[0]) + group("table-rows", rows[1]) + \
+            group("table-row-group", group("table-row-group", rows[2]) + rows[3])
+        expected, _, _ = self.parse(ods(self.folder / "plain.ods", "".join(rows)))
+        self.assertEqual(self.parse(ods(self.folder / "grouped.ods", grouped))[0], expected)
+        self.assertEqual((expected[0]["data"]["headers"], expected[0]["data"]["material_data_rows"]), (["name", "amount"], 4))
+        rows, _, _ = self.parse(ods(self.folder / "nested.ods", ods_row("name") + group("table-row-group", ods_row(nested))))
+        self.assertEqual((rows[0]["data"]["headers"], rows[0]["data"]["material_data_rows"]), (["name"], 1))
 
     def test_document_type_declarations_are_refused_by_the_parser(self):
         doctype = '<!DOCTYPE a [<!ENTITY e "expanded">]>'
@@ -218,16 +252,63 @@ class ArchiveTest(ParserTest):
             with self.assertRaisesRegex(prepare.PrepareError, "malformed XML"):
                 prepare.parse_xml(payload, "part.xml")
 
-    def test_docx_pictures_are_counted_and_not_called_read(self):
+    def test_docx_text_is_read_wherever_word_wraps_it(self):
+        moved = "<w:moveFrom><w:r><w:t>old place</w:t></w:r></w:moveFrom><w:del><w:r><w:delText>gone</w:delText></w:r></w:del>"
+        box = "<w:{0}><w:txbxContent>" + paragraph("Boxed") + "</w:txbxContent></w:{0}>"
+        emoji = alternatives("<w:unknown/>", "<w:t>:)</w:t>")
+        body = (paragraph("First") + control(paragraph("Title", "Heading1") + control(paragraph("Nested control")))
+                + f"<w:customXml>{paragraph('Custom XML')}</w:customXml><w:ins>{paragraph('Inserted')}</w:ins>"
+                + f"<w:p>{moved}<w:moveTo><w:r><w:t>New</w:t><w:noBreakHyphen/><w:t>place</w:t></w:r></w:moveTo></w:p>"
+                + alternatives(paragraph("Newer version"), paragraph("Older version"))
+                + f"<w:unknown>{paragraph('Unknown wrapper')}</w:unknown>"
+                + table(control(table_row(paragraph("Row control"), control(f"<w:tc>{paragraph('Cell control')}</w:tc>"))),
+                        table_row(paragraph("Deleted row")).replace("<w:tr>", "<w:tr><w:trPr><w:del/></w:trPr>"),
+                        table_row(paragraph("Total") + paragraph("100"), table(table_row(paragraph("Inner table")))))
+                + f"<w:p><w:r>{alternatives(box.format('drawing'), box.format('pict'))}</w:r><w:r><w:t>Beside</w:t>{emoji}</w:r></w:p>")
+        header = f'<w:hdr xmlns:w="{W}">{paragraph("Header", extra=box.format("pict"))}</w:hdr>'
+        rows, coverage, _ = self.parse(docx(self.folder / "wrapped.docx", body, header1=header))
+        found = [(row["locator"], row["text"].split("\n") if "text" in row else row["data"]["cells"]) for row in rows]
+        self.assertEqual(found, [
+            ("paragraph:1-1/chunk:1", ["First"]),
+            ("paragraph:2-8/chunk:1", ["Title", "Nested control", "Custom XML", "Inserted", "New-place", "Newer version",
+                                       "Unknown wrapper"]),
+            ("table:1/row:1", ["Row control", "Cell control"]),
+            ("table:1/row:2", ["Total\n100", "Inner table"]),
+            ("paragraph:9-9/chunk:1", ["Boxed", "Beside:)"]),
+            ("word/header1.xml:1-1/chunk:1", ["Header", "Boxed"]),
+        ])
+        self.assertEqual((coverage["body_paragraphs"], coverage["body_tables"]), (9, 1))
+
+    def test_docx_in_strict_format_reads_the_same(self):
+        picture = '<w:drawing><wp:docPr name="Chart" descr="Sales by month"/></w:drawing>'
+        normal = docx(self.folder / "normal.docx", paragraph("Title", "Heading1") + control(paragraph("Text", extra=picture))
+                      + table(table_row(paragraph("Cell", extra=picture + "<w:tab/>"))))
+        strict = self.folder / "strict.docx"
+        with zipfile.ZipFile(normal) as source, zipfile.ZipFile(strict, "w") as target:
+            xml = source.read("word/document.xml").decode()
+            for old, new in {W: "wordprocessingml/main", WP: "drawingml/wordprocessingDrawing", MATH: "officeDocument/math"}.items():
+                xml = xml.replace(old, "http://purl.oclc.org/ooxml/" + new)
+            target.writestr("word/document.xml", xml)
+        (expected, coverage, _), (rows, strict_coverage, _) = self.parse(normal), self.parse(strict)
+        self.assertEqual(rows, expected)
+        self.assertEqual({**strict_coverage, "archive": 0}, {**coverage, "archive": 0})
+        self.assertEqual([row["locator"] for row in rows if row["type"] == "visual_reference"],
+                         ["paragraph:2/visual:1", "table:1/row:1/visual:1"])
+
+    def test_docx_pictures_and_other_unread_content_are_counted(self):
         drawing = "<w:drawing/>"
-        both = f"<mc:AlternateContent><mc:Choice>{drawing}</mc:Choice><mc:Fallback><w:pict/></mc:Fallback></mc:AlternateContent>"
-        body = (paragraph("One", extra=both) + paragraph("Two", extra="<w:object/>")
-                + f"<w:tbl><w:tr><w:tc>{paragraph('Three', extra=drawing)}</w:tc></w:tr></w:tbl>")
+        body = (paragraph("One", extra=alternatives(drawing, "<w:pict/>")) + paragraph("Two", extra="<w:object/>")
+                + table(table_row(paragraph("Three", extra=drawing))) + "<w:altChunk/>"
+                + paragraph("Four", extra="<m:oMath><m:r><m:t>x=2</m:t></m:r></m:oMath>"))
         header = f'<w:hdr xmlns:w="{W}">{paragraph("Logo", extra="<w:pict/>")}</w:hdr>'
-        _, coverage, _ = self.parse(docx(self.folder / "pictures.docx", body, header1=header, media="png"))
+        comments = f'<w:comments xmlns:w="{W}"><w:comment>{paragraph("Is this right?")}</w:comment></w:comments>'
+        _, coverage, _ = self.parse(docx(self.folder / "pictures.docx", body, header1=header, media="png", comments=comments))
         self.assertIn("not rendered or inspected: 4;", coverage["visuals"])
+        self.assertEqual(coverage["unread"],
+                         "imported or linked documents not read: 1; equations not read: 1; comments not read: 1")
         _, coverage, _ = self.parse(docx(self.folder / "bullet.docx", paragraph("Text"), media="png"))
         self.assertIn("not rendered or inspected: 1;", coverage["visuals"])
+        self.assertNotIn("unread", coverage)
 
 
 class PreparationResultTest(unittest.TestCase):
@@ -248,15 +329,28 @@ class PreparationResultTest(unittest.TestCase):
     def preparation(self, kb: KB, number: int) -> dict:
         return json.loads((kb.kb / "sources.json").read_text(encoding="utf-8"))["sources"][number - 1]["preparation"]
 
-    def test_docx_with_pictures_is_partial_and_not_complete(self):
+    def test_docx_is_complete_only_when_everything_was_read(self):
         kb = KB(self)
         self.register(kb, docx(kb.root / "plain.docx", paragraph("Only words.")),
-                      docx(kb.root / "pictures.docx", paragraph("See the picture.", extra="<w:drawing/>")))
-        self.assertEqual(self.prepare(kb, "SRC-0001", "SRC-0002")["outcome"], "committed")
-        plain, pictures = self.preparation(kb, 1), self.preparation(kb, 2)
+                      docx(kb.root / "pictures.docx", paragraph("See the picture.", extra="<w:drawing/>")),
+                      docx(kb.root / "textless.docx", paragraph("") + table(table_row(paragraph("")))))
+        self.assertEqual(self.prepare(kb, "SRC-0001", "SRC-0002", "SRC-0003")["outcome"], "committed")
+        plain, pictures, textless = (self.preparation(kb, number) for number in (1, 2, 3))
         self.assertEqual((plain["status"], plain["level"]), ("prepared", "complete_relevant_extraction"))
         self.assertEqual(plain["coverage"]["visuals"], "inventory and embedded alternative text only; no rendering or OCR")
+        self.assertNotIn("unread", plain["coverage"])
         self.assertEqual((pictures["status"], pictures["level"]), ("partial", "searchable_text"))
+        self.assertEqual((textless["status"], textless["level"]), ("partial", "searchable_text"))
+        self.assertIn("no text was found in the document body", textless["coverage"]["unread"])
+
+    def test_viewer_shows_a_partial_preparation_as_prepared_but_incomplete(self):
+        # The page's behaviour needs a browser; this keeps its texts, colours and filter in step with the statuses.
+        page = (PACKAGE / "_engine" / "kb-viewer.html").read_text(encoding="utf-8")
+        texts = page.partition("const PREP_HELP = {")[2].partition("};")[0]
+        for status in ("prepared", "partial"):
+            self.assertIn(f"\n  {status}: ", texts)
+            self.assertIn(f"\n.badge.{status} ", page)
+        self.assertIn('["partial", "Prepared, incomplete", ', page)
 
     def test_older_preparations_are_reported_until_upgraded(self):
         kb = KB(self)

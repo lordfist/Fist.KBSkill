@@ -306,18 +306,93 @@ R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+MATH_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+# Word's "Strict Open XML" format has the same elements in other namespaces.
+STRICT_NS = {
+    "http://purl.oclc.org/ooxml/wordprocessingml/main": W_NS,
+    "http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing": WP_NS,
+    "http://purl.oclc.org/ooxml/officeDocument/math": MATH_NS,
+}
+# Content controls, custom XML and tracked insertions only wrap content, at any level. What was deleted or moved away
+# is no longer content, and the properties of a wrapper never were.
+WORD_WRAPPERS = {qname(W_NS, name) for name in ("sdt", "sdtContent", "customXml", "ins", "moveTo")}
+WORD_DROPPED = {qname(W_NS, name) for name in ("del", "moveFrom", "sdtPr", "sdtEndPr", "customXmlPr")}
+WORD_DELETED_ROW = f"{qname(W_NS, 'trPr')}/{qname(W_NS, 'del')}"
+WORD_VISUALS = {qname(W_NS, name) for name in ("drawing", "pict", "object")}
+WORD_IMPORTS = {qname(W_NS, name) for name in ("altChunk", "subDoc")}
+
+
+def word_part(archive: zipfile.ZipFile, name: str) -> ET.Element:
+    """One part as its current content in the transitional namespaces, without wrappers around blocks, rows or runs.
+    Of the alternative versions of one content, the first with text counts, else the first."""
+    def transitional(tag: str) -> str:
+        namespace, _, local = tag[1:].partition("}")
+        return qname(STRICT_NS[namespace], local) if namespace in STRICT_NS else tag
+
+    root = parse_xml(safe_xml_bytes(archive, name), name)
+    strict = root.tag != transitional(root.tag)
+    with_text: set[ET.Element] = set()
+    for element in reversed(list(root.iter())):  # children before their parents
+        if strict:
+            element.tag = transitional(element.tag)
+            for key in list(element.attrib):
+                element.attrib[transitional(key)] = element.attrib.pop(key)
+        if element.tag not in WORD_DROPPED and (
+                (element.tag == qname(W_NS, "t") and element.text) or not with_text.isdisjoint(element)):
+            with_text.add(element)
+    parents = [root]
+    while parents:
+        parent = parents.pop()
+        children: list[ET.Element] = []
+        pending = list(reversed(parent))
+        while pending:
+            child = pending.pop()
+            if child.tag in WORD_WRAPPERS:
+                pending.extend(reversed(child))
+            elif child.tag == qname(MC_NS, "AlternateContent") and len(child):
+                pending.extend(reversed(next((version for version in child if version in with_text), child[0])))
+            elif child.tag not in WORD_DROPPED and not (
+                    child.tag == qname(W_NS, "tr") and child.find(WORD_DELETED_ROW) is not None):
+                children.append(child)
+        parent[:] = children
+        parents.extend(children)
+    return root
 
 
 def word_text(element: ET.Element) -> str:
+    """The text of a paragraph, or of a cell; paragraphs inside it, as in a cell or text box, are separate lines."""
     pieces: list[str] = []
-    for node in element.iter():
+    edge = "\x1e"  # cannot occur in XML text, so only these are merged below
+    pending: list[ET.Element | str] = [element]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, str):
+            pieces.append(node)
+            continue
         if node.tag == qname(W_NS, "t") and node.text:
             pieces.append(node.text)
         elif node.tag == qname(W_NS, "tab"):
             pieces.append("\t")
         elif node.tag in {qname(W_NS, "br"), qname(W_NS, "cr")}:
             pieces.append("\n")
-    return clean_text("".join(pieces))
+        elif node.tag == qname(W_NS, "noBreakHyphen"):
+            pieces.append("-")
+        elif node.tag == qname(W_NS, "p") and node is not element:
+            pieces.append(edge)
+            pending.append(edge)
+        pending.extend(reversed(node))
+    return clean_text(re.sub(edge + "+", "\n", "".join(pieces)))
+
+
+def word_paragraphs(part: ET.Element) -> Iterable[ET.Element]:
+    """Paragraphs in document order. One inside another, as in a text box, belongs to the outer one's text."""
+    pending = [part]
+    while pending:
+        element = pending.pop()
+        if element.tag == qname(W_NS, "p"):
+            yield element
+        else:
+            pending.extend(reversed(element))
 
 
 def word_paragraph_style(element: ET.Element) -> str | None:
@@ -330,16 +405,19 @@ def word_paragraph_style(element: ET.Element) -> str | None:
     return style.attrib.get(qname(W_NS, "val"))
 
 
-def count_visuals(part: ET.Element) -> int:
-    """Pictures, drawings and embedded objects of one part. An older-format fallback copy of one is not another."""
-    count = 0
-    pending = [part]
-    while pending:
-        element = pending.pop()
-        if element.tag != qname(MC_NS, "Fallback"):
-            count += element.tag in {qname(W_NS, "drawing"), qname(W_NS, "pict"), qname(W_NS, "object")}
-            pending.extend(element)
-    return count
+def visual_references(element: ET.Element, locator: str, redactions: collections.Counter[str]) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "visual_reference",
+            "locator": f"{locator}/visual:{drawing_index}",
+            "data": {
+                "name": redact_text(docpr.attrib.get("name", ""), redactions),
+                "alternative_text": redact_text(docpr.attrib.get("descr") or docpr.attrib.get("title") or "", redactions),
+                "inspection": "not rendered by preparer",
+            },
+        }
+        for drawing_index, docpr in enumerate(element.iter(qname(WP_NS, "docPr")), 1)
+    ]
 
 
 def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -354,36 +432,27 @@ def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list
     }
     with zipfile.ZipFile(path, "r") as archive:
         names = {info.filename for info in archive.infolist()}
-        root = parse_xml(safe_xml_bytes(archive, "word/document.xml"), "word/document.xml")
+        root = word_part(archive, "word/document.xml")
         body = root.find(qname(W_NS, "body"))
-        visuals = count_visuals(root)
+        elements = collections.Counter(element.tag for element in root.iter())
+        body_has_text = False
         paragraph_index = 0
         table_index = 0
         pending_paragraphs: list[tuple[int, str, str | None]] = []
         current_heading: str | None = None
         if body is not None:
             for child in list(body):
-                if child.tag == qname(W_NS, "p"):
+                text = "" if child.tag == qname(W_NS, "tbl") else word_text(child)
+                # Any other block that has text is read like a paragraph, so no unknown wrapper can hide it.
+                if child.tag == qname(W_NS, "p") or text:
                     paragraph_index += 1
-                    text = word_text(child)
+                    body_has_text = body_has_text or bool(text)
                     style = word_paragraph_style(child)
                     if style and "heading" in style.casefold() and text:
                         # A label repeated on later rows: redacted, but counted only as the body text it also is.
                         current_heading = redact_text(text, collections.Counter())
                     pending_paragraphs.append((paragraph_index, text, current_heading))
-                    for drawing_index, docpr in enumerate(child.iter(qname(WP_NS, "docPr")), 1):
-                        alt = docpr.attrib.get("descr") or docpr.attrib.get("title")
-                        rows.append(
-                            {
-                                "type": "visual_reference",
-                                "locator": f"paragraph:{paragraph_index}/visual:{drawing_index}",
-                                "data": {
-                                    "name": redact_text(docpr.attrib.get("name", ""), redactions),
-                                    "alternative_text": redact_text(alt or "", redactions),
-                                    "inspection": "not rendered by preparer",
-                                },
-                            }
-                        )
+                    rows.extend(visual_references(child, f"paragraph:{paragraph_index}", redactions))
                 elif child.tag == qname(W_NS, "tbl"):
                     add_text_records(rows, "paragraph", "paragraph", pending_paragraphs, redactions)
                     pending_paragraphs = []
@@ -400,6 +469,8 @@ def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list
                                 "data": {"cells": cells, "heading": current_heading},
                             }
                         )
+                        body_has_text = body_has_text or any(cells)
+                        rows.extend(visual_references(tr, f"table:{table_index}/row:{row_index}", redactions))
             add_text_records(rows, "paragraph", "paragraph", pending_paragraphs, redactions)
 
         for prefix, kind in (
@@ -409,12 +480,13 @@ def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list
             ("word/endnotes", "endnote"),
         ):
             for name in sorted(item for item in names if item.startswith(prefix) and item.endswith(".xml")):
-                part = parse_xml(safe_xml_bytes(archive, name), name)
-                visuals += count_visuals(part)
+                part = word_part(archive, name)
+                elements.update(element.tag for element in part.iter())
                 values: list[tuple[int, str, str | None]] = []
-                for index, paragraph in enumerate(part.iter(qname(W_NS, "p")), 1):
+                for index, paragraph in enumerate(word_paragraphs(part), 1):
                     values.append((index, word_text(paragraph), None))
                 add_text_records(rows, kind, name, values, redactions)
+                rows.extend(visual_references(part, name, redactions))
 
         media = sorted(name for name in names if name.startswith("word/media/") and not name.endswith("/"))
         if media:
@@ -431,10 +503,23 @@ def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list
             )
         # Media that none of these parts shows (a picture bullet, for example) is still content that was not read.
         embedded = [name for name in names if name.startswith("word/embeddings/") and not name.endswith("/")]
-        visuals = visuals or len(media) + len(embedded)
+        visuals = sum(elements[tag] for tag in WORD_VISUALS) or len(media) + len(embedded)
         if visuals:
             coverage["visuals"] = (f"pictures, drawings or embedded objects not rendered or inspected: {visuals}; "
                                    "inventory and embedded alternative text only")
+        unread = []
+        if imports := sum(elements[tag] for tag in WORD_IMPORTS):
+            unread.append(f"imported or linked documents not read: {imports}")
+        if equations := elements[qname(MATH_NS, "oMath")]:
+            unread.append(f"equations not read: {equations}")
+        if "word/comments.xml" in names:
+            notes = word_part(archive, "word/comments.xml").findall(qname(W_NS, "comment"))
+            if notes:
+                unread.append(f"comments not read: {len(notes)}")
+        if not body_has_text:
+            unread.append("no text was found in the document body; text stored in an unknown form is not read")
+        if unread:
+            coverage["unread"] = "; ".join(unread)
 
         external: list[dict[str, str]] = []
         for name in sorted(item for item in names if item.endswith(".rels")):
@@ -817,6 +902,21 @@ def ods_cell_text(cell: ET.Element) -> str:
     return clean_text(" ".join(parts))
 
 
+ODS_ROW_GROUPS = {qname(ODS_TABLE_NS, name) for name in ("table-header-rows", "table-row-group", "table-rows")}
+
+
+def ods_rows(sheet: ET.Element) -> Iterable[ET.Element]:
+    """The rows of one sheet in order, also inside print-title and outline groups. Cells are not searched, so a table
+    nested in one adds no rows. (Column groups hold only column definitions; cells are always in rows.)"""
+    pending = list(reversed(sheet))
+    while pending:
+        element = pending.pop()
+        if element.tag == qname(ODS_TABLE_NS, "table-row"):
+            yield element
+        elif element.tag in ODS_ROW_GROUPS:
+            pending.extend(reversed(element))
+
+
 def ods_repetition(element: ET.Element, attribute: str, limit: int, sheet: str) -> int:
     value = element.attrib.get(qname(ODS_TABLE_NS, attribute), "1")
     try:
@@ -845,7 +945,7 @@ def prepare_ods(path: Path, redactions: collections.Counter[str]) -> tuple[list[
         material_rows: list[tuple[list[str], int]] = []
         logical_rows = 0
         formula_count = 0
-        for row in sheet.findall(qname(ODS_TABLE_NS, "table-row")):
+        for row in ods_rows(sheet):
             # ODS producers write equal neighbouring rows, and the unused tail of a
             # spreadsheet, as one repeated row. Count it arithmetically; never expand it.
             row_repeat = ods_repetition(row, "number-rows-repeated", 10_000_000, name)
@@ -1273,7 +1373,8 @@ def _prepare(source_ids: list[str], actor: str, upgrade: bool, progress: dict[st
         candidates[destination] = payload
         coverage = result["coverage"]
         status = "partial" if any(phrase in json.dumps(coverage, ensure_ascii=False).casefold()
-                                  for phrase in ("not rendered", "not performed", "imperfect", "not retained")) else "prepared"
+                                  for phrase in ("not rendered", "not performed", "imperfect", "not retained",
+                                                 "not read")) else "prepared"
         source["preparation"] = {
             "status": status, "level": effective_preparation_level(source, path, status),
             "path": destination.relative_to(KB_ROOT).as_posix(), "version": version,

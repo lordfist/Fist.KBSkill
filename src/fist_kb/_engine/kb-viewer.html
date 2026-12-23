@@ -300,6 +300,7 @@ ul.tasks li.beat .mark::after { content: ""; position: absolute; left: 50%; top:
 .badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 0 7px; border-radius: 9px; white-space: nowrap;
   color: var(--muted); background: var(--chip); }
 .badge.prepared { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.badge.partial { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
 .badge.failed, .badge.stale { color: var(--bad); background: color-mix(in srgb, var(--bad) 14%, transparent); }
 .result.src:hover { background: var(--accent-soft); border-left-color: var(--accent); }
 .result.src.on { background: color-mix(in srgb, var(--accent) 16%, transparent); border-left-color: var(--accent); }
@@ -1415,7 +1416,7 @@ function overviewBody(D) {
   const tasks = D.records.filter(r => r.kind === "task");
   const attention = needsAttention(D);
   const pinned = asList(c.pinned);
-  const prepared = D.sources.filter(s => s.preparation?.status === "prepared").length;
+  const prepared = D.sources.filter(isPrepared).length, partial = D.sources.filter(s => prepStatus(s) === "partial").length;
   const stat = (num, label, href, cls) => el("a", { class: `stat${cls ? " " + cls : ""}`, href },
     el("div", { class: "num" }, num), el("div", { class: "lbl" }, label));
   const attentionHref = recordsHref([...ATTENTION.map(s => ["status", s])]);
@@ -1440,7 +1441,7 @@ function overviewBody(D) {
           recordsHref([["kind", "task"], ...uniq(tasks.filter(isOpenTask).map(t => t.status)).map(s => ["status", s])]), tasks.some(isOpenTask) ? "open" : ""),
         stat(attention.length, attention.length ? [el("span", { class: "attn-dot", "aria-hidden": "true" }), "need attention"] : "need attention",
           attentionHref, attention.length ? "warn" : ""),
-        stat(`${prepared}/${D.sources.length}`, "sources prepared", "#sources"),
+        stat(`${prepared}/${D.sources.length}`, partial ? `sources prepared · ${partial} incomplete` : "sources prepared", "#sources"),
         stat(D.revision, D.live && c.last_write ? `revisions · ${fmtAgo(c.last_write.at)}` : "revisions", "#journal"))),
     ...(D.live ? [sinceVisit()].filter(Boolean) : []),  // only after an earlier visit with changes since
     el("div", { class: "ov-two" },
@@ -1856,10 +1857,18 @@ function timeline(id, terms) {
 // ------------------------------------------------------------------ sources
 const PREP_HELP = {
   prepared: "its text is stored in the KB and can be searched",
+  partial: "prepared but incomplete: what was read is stored in the KB and can be searched; the list below says what was read and what was not",
   stale: "the file changed after it was prepared",
   failed: "preparing it did not work",
 };
 const prepStatus = s => s.preparation?.status || "not prepared";
+const isPrepared = s => ["prepared", "partial"].includes(prepStatus(s));  // completely or in part
+const PREP_FILTERS = [
+  ["", "All sources", () => true],
+  ["yes", "Prepared", isPrepared],
+  ["partial", "Prepared, incomplete", s => prepStatus(s) === "partial"],
+  ["no", "Not prepared", s => !isPrepared(s)],
+];
 const SOURCE_SORTS = {
   id: (a, b) => a.source_id.localeCompare(b.source_id, undefined, { numeric: true }),
   cited: (a, b) => (KB.srcUse.get(b.source_id) || []).length - (KB.srcUse.get(a.source_id) || []).length || SOURCE_SORTS.id(a, b),
@@ -1869,8 +1878,9 @@ const SOURCE_SORTS = {
 VIEWS.sources = (target, params) => {
   const q = (params.get("q") || "").toLowerCase(), open = params.get("open"), prep = params.get("prep") || "";
   const sort = params.get("sort") || "id";
+  const [, , prepMatches] = PREP_FILTERS.find(([value]) => value === prep) || PREP_FILTERS[0];
   const rows = KB.sources.filter(s => (!q || strings(s).join("\n").toLowerCase().includes(q)) &&
-    (!prep || (prep === "yes") === (prepStatus(s) === "prepared"))).sort(SOURCE_SORTS[sort] || SOURCE_SORTS.id);
+    prepMatches(s)).sort(SOURCE_SORTS[sort] || SOURCE_SORTS.id);
   const set = (key, value) => { const p = new URLSearchParams(params); value ? p.set(key, value) : p.delete(key); go("sources", p); };
 
   // Search, sort and the prepared filter sit in the sticky header, like on the Records page.
@@ -1881,7 +1891,7 @@ VIEWS.sources = (target, params) => {
   const select = (key, value, options) => el("select", { onchange: e => set(key, e.target.value) },
     options.map(([v, label]) => el("option", { value: v, selected: v === value }, label)));
   $("#subbar").append(el("div", { class: "toolbar" }, search,
-    select("prep", prep, [["", "All sources"], ["yes", "Prepared"], ["no", "Not prepared"]]),
+    select("prep", prep, PREP_FILTERS),
     select("sort", sort, [["id", "ID"], ["cited", "Most cited"], ["registered", "Recently registered"], ["title", "Title"]]),
     el("span", { class: "muted small" }, `${rows.length} of ${KB.sources.length} sources`)));
 
