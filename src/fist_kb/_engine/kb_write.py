@@ -297,10 +297,12 @@ def confirm_preview(state: store.State, request: dict[str, Any], actor: str, pro
             return repeated
     builder = Builder(state, pending["by"], pending["at"], pending.get("expect_revision"))
     builder.apply_all(pending["changes"])
-    builder.finish(pending["note"], pending["request_id"], pending["request_sha256"])
+    entry = builder.finish(pending["note"], pending["request_id"], pending["request_sha256"])
     if candidate_hash(builder) != pending["candidate_sha256"]:
         raise KBError("preview_mismatch", "the rebuilt candidate differs from the preview",
                       "Nothing was written. Preview again.")
+    if actor != pending["by"]:  # Only after the check: the preview could not know who confirms it.
+        entry["confirmed_by"] = actor
     result = publish(state, builder, progress)
     result["confirmed"] = preview_id
     return result
@@ -838,10 +840,18 @@ class Builder:
         elif locator.get("type") == "url" and set(locator) == {"type", "url"} and \
                 re.fullmatch(r"https?://\S+", str(locator.get("url", ""))):
             row["locator"] = {"type": "url", "url": locator["url"]}
-            if body.get("sha256"):
-                row["sha256"] = str(body["sha256"]).upper()
-            if body.get("size_bytes") is not None:
-                row["size_bytes"] = body["size_bytes"]
+            digest, size = body.get("sha256"), body.get("size_bytes")
+            if digest is not None:
+                if not isinstance(digest, str) or not store.SHA_RE.fullmatch(digest.upper()):
+                    raise KBError("value_invalid", f"change {index}: sha256 {shown(digest)} is not a SHA-256",
+                                  "Give its 64 hexadecimal digits alone, without a prefix such as sha256:, or leave sha256 "
+                                  "out.", change=index)
+                row["sha256"] = digest.upper()
+            if size is not None:
+                if type(size) is not int or size < 0:
+                    raise KBError("value_invalid", f"change {index}: size_bytes {shown(size)} is not a whole number, 0 or "
+                                  "more", "Give the number alone, such as 2048, or leave size_bytes out.", change=index)
+                row["size_bytes"] = size
         else:
             raise KBError("value_invalid", f"change {index}: locator is {{type: file, path}} or {{type: url, url}}",
                           change=index)

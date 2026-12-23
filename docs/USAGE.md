@@ -87,7 +87,7 @@ fist-kb --kb /absolute/path/to/project/KnowledgeBase read '{"ids": ["FACT-0001"]
 | `{}` | Orientation: full core; current task essentials (title, status, step, next, stop, rule titles), or a hint when no task is set; recent writes; index (counts, topics, open questions, active tasks); the task's other fields and last 3 log entries; pinned records |
 | `{"ids": [...], "fields"?: [...], "log"?: N or "all" or {"from": n, "to": m}, "history"?: true or [fields]}` | Current fields of each record, then its log and history entries if asked. Unknown IDs are listed in `missing` with the nearest IDs |
 | `{"topic": "..."}` | Route members: full current fields for the first records, summaries after half a page |
-| `{"query": "...", "topic"?: "...", "scope"?: "current" or "all"}` | Search over current fields and log entries (`all` adds history), at most 3 matching places per record with snippets, plus matching sources and prepared evidence. Records whose recorded status is superseded, historical or cancelled rank at half weight (disputed at three quarters) and name `superseded_by`. A miss names the scope searched |
+| `{"query": "...", "topic"?: "...", "scope"?: "current" or "all"}` | Search over current fields and log entries (`all` adds history), at most 3 matching places per record with snippets, plus matching sources and prepared evidence. Records whose recorded status is superseded, historical or cancelled rank at half weight (disputed at three quarters) and name `superseded_by`. A miss names the scope searched and any terms of one character, which are not searched; a query with no longer term is refused |
 | `{"kinds": [...], "status"?: [...]}` | Filtered list of summaries |
 | `{"changes_since": REV}` | The writes after that revision, with their notes and operations |
 | `{"request": "ID"}` | Whether a write with that `request_id` was committed |
@@ -96,7 +96,7 @@ Common keys: `limit` (records, default 25) and `budget` (estimated tokens per pa
 
 Every result has `ok`, `revision`, `mode`, `results`, `page`, `complete` and `continue`. A read never fails because something is large: a record that does not fit a page is split into a head (`"split": true`) and its fields, and a long value, including an oversized title, into numbered chunks. When `complete` is false, send `{"continue": TOKEN}` alone for the next page. The token carries the request and the revision; if the KB changed in between, the answer is `revision_changed` and you read again.
 
-Search is lexical: try the specific name or configuration and useful alternate wording. A negative result covers only the scope it names; before saying the KB lacks something, search for the specific name or phenomenon, with `"scope": "all"` when older wording matters. Rank, recency and status do not establish authority or truth. Rule titles in orientation are navigation: read the decisions with `ids` before relying on them.
+Search is lexical: try the specific name or configuration and useful alternate wording. Other forms of a word count as the word itself (`importing` finds `import` and `importer`); a word that only begins the same way (`importance`) is found too, at the lowest strength. A negative result covers only the scope it names; before saying the KB lacks something, search for the specific name or phenomenon, with `"scope": "all"` when older wording matters. Rank, recency and status do not establish authority or truth. Rule titles in orientation are navigation: read the decisions with `ids` before relying on them.
 
 ## Records
 
@@ -140,14 +140,14 @@ Preserve facts, owner decisions, source claims, inferences, assumptions, recomme
 | `status` | `{"status": {"id": "REC-0001", "status": "superseded", "by": "REC-0002", "reason": "..."}}` | Changes status; `superseded` needs `by` and links both records; a reason becomes a log entry |
 | `restore` | `{"restore": {"id": "FACT-0002", "history": 7}}` | Puts an archived value back; the current one is archived |
 | `core` | `{"core": {"current_task": "$t"}}`, `{"core": {"pin": ["DEC-0002"]}}`, `{"core": {"unpin": [...]}}`, `{"core": {"route": {"topic": "release", "about": "...", "lead": ["$d"]}}}`, `{"core": {"remove_route": "old"}}`, `{"core": {"purpose": "..."}}`, `{"core": {"owner": "..."}}`, `{"core": {"guest_reads": false}}` | Named core edits; one key per operation |
-| `source` | `{"source": {"ref": "s", "locator": {"type": "file", "path": "/absolute/path/to/project/data.csv"}, "title": "..."}}` | Registers a source (the tool hashes a file); cite it as `"$s"` |
+| `source` | `{"source": {"ref": "s", "locator": {"type": "file", "path": "/absolute/path/to/project/data.csv"}, "title": "..."}}` | Registers a source (the tool hashes a file); cite it as `"$s"`. With `{"type": "url", "url": "..."}` you may give `sha256` (64 hexadecimal digits) and `size_bytes` (a whole number) |
 | `source` (revision) | `{"source": {"ref": "s2", "revises": "SRC-0001", "reason": "...", "record_ids": ["DEC-0003"], "git_commit": "FULL_COMMIT"}}` or `history_unavailable_reason` instead of `git_commit` | After an authorized edit of a registered file: a new version at the same path with the current hash; the old version keeps its identity and records the supersession |
 
 All operations in one call commit together as one revision, or none do. `by` names the writer; the CLI also reads `KB_ACTOR`.
 
 **Revisions.** Additive operations (`new`, `log`, `add`, `source`) need no revision. Replacing operations (`set`, `remove`, `restore`, `status`, `core`) need `expect_revision`, the revision of the read or write result the change is based on, never simply the latest. A target record (or core field) changed after that revision is refused as `stale_target`; `written_since` names the writes that changed the record, also when another record was superseded by it; unrelated writes since then do not block.
 
-**Result.** `committed` returns the new `revision`, allocated `ids` (`{"d": "DEC-0002"}`) and one echo per change: short values whole, a span diff of long text, and for replaced values their history number and size. Read the echo and correct a mistake with another write before anything relies on it. `preview: true` returns the same echo with `outcome: "preview"` and a `preview_id`; `{"confirm": PREVIEW_ID, "by": ...}` commits exactly that candidate, or refuses if the KB changed. A `request_id` is bound to its operations, note and writer: repeating the same request returns the first outcome without writing; the same ID with different content is refused.
+**Result.** `committed` returns the new `revision`, allocated `ids` (`{"d": "DEC-0002"}`) and one echo per change: short values whole, a span diff of long text, and for replaced values their history number and size. Read the echo and correct a mistake with another write before anything relies on it. `preview: true` returns the same echo with `outcome: "preview"` and a `preview_id`; `{"confirm": PREVIEW_ID, "by": ...}` commits exactly that candidate, or refuses if the KB changed. When someone other than the previewing writer confirms, the write names them in `confirmed_by`; `by` stays the writer of the preview. A `request_id` is bound to its operations, note and writer: repeating the same request returns the first outcome without writing; the same ID with different content is refused.
 
 ### Example 1: save a new finding
 
@@ -234,7 +234,7 @@ Errors come as `{"ok": false, "outcome": "not_written", "error": {"code", "messa
 | `field_not_allowed` | The kind has no such field; use a log entry or a linked record |
 | `field_protected` | Set by the tool or by the `status` operation |
 | `field_too_large` | Over a limit; keep the current answer short and move detail to the log or a linked record |
-| `value_invalid` | Wrong type, empty text, unknown ID in a list, bad locator or a file outside the evidence boundary |
+| `value_invalid` | Wrong type, empty text, unknown ID in a list, bad locator, hash or size, or a file outside the evidence boundary |
 | `unknown_id`, `unknown_ref`, `ref_invalid` | No such record (with nearest IDs), undefined `$ref`, or a bad `ref` name |
 | `history_unknown` | No such history entry for `restore` |
 | `duplicate_source` | Already registered; cite the existing source ID |

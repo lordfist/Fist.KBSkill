@@ -87,13 +87,17 @@ class KB:
     def state_bytes(self) -> dict[str, bytes]:
         return {name: (self.kb / name).read_bytes() for name in ("core.json", "records.jsonl", "journal.jsonl", "sources.json")}
 
-    def import_records(self, rows: list[dict]) -> None:
-        """Simulate migrated records, which may exceed the limits: write them directly and recommit the hash."""
-        records = "".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in rows).encode()
-        (self.kb / "records.jsonl").write_bytes(records)
+    def import_state(self, file: str, data: bytes) -> None:
+        """Simulate state that this version would not write: put it there directly and recommit the hash."""
+        (self.kb / file).write_bytes(data)
         core = json.loads((self.kb / "core.json").read_text(encoding="utf-8"))
-        core["state_files"]["records"] = hashlib.sha256(records).hexdigest().upper()
+        core["state_files"][file.split(".")[0]] = hashlib.sha256(data).hexdigest().upper()
         (self.kb / "core.json").write_text(json.dumps(core, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def import_records(self, rows: list[dict]) -> None:
+        """Simulate migrated records, which may exceed the limits."""
+        self.import_state("records.jsonl", "".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+                                                   for row in rows).encode())
 
     def all_parts(self, request: dict) -> list[dict]:
         parts, result = [], self.read(request)
@@ -339,6 +343,25 @@ class RevisionSafetyTest(unittest.TestCase):
         self.assertEqual((confirmed["outcome"], confirmed["revision"]), ("committed", preview["would_be_revision"]))
         self.assertEqual(kb.write({"confirm": preview["preview_id"]})["error"]["code"], "preview_stale")
 
+    def test_another_writer_who_confirms_a_preview_is_recorded(self):
+        kb = KB(self)
+        for confirming in ("Writer A", "Writer C"):
+            preview = kb.write({"changes": [new("observed_fact", "Fact", "Synthetic")], "by": "Writer A",
+                                "preview": True, "request_id": confirming})
+            confirmed = kb.write({"confirm": preview["preview_id"], "by": confirming})
+            self.assertEqual(confirmed["outcome"], "committed", confirmed)
+        expected = [("Writer A", None), ("Writer A", "Writer C")]
+        export = kb.cli("admin", "export")
+        recent = next(part["recent_writes"] for part in kb.read()["results"] if "recent_writes" in part)
+        asked = [kb.read({"request": writer})["results"][0] for writer in ("Writer A", "Writer C")]
+        for place, writes in (("journal", [row for row in export["journal"] if row["type"] == "write"]),
+                              ("orientation", recent), ("changes", kb.read({"changes_since": 1})["results"]),
+                              ("request", asked)):
+            with self.subTest(place=place):
+                self.assertEqual([(entry["by"], entry.get("confirmed_by")) for entry in writes], expected)
+        self.assertEqual([row["created_by"] for row in export["records"]], ["Writer A", "Writer A"])
+        self.assertTrue(kb.cli("admin", "validate")["ok"])
+
 
 class CrashOutcomeTest(unittest.TestCase):
     """Injected faults give the documented outcome; nothing retries; a broken state refuses writes."""
@@ -441,6 +464,19 @@ class OrientationAndFindTest(unittest.TestCase):
         self.assertEqual((listed["matches"], listed["omitted_matches"]), (8, 5))
         changes = kb.read({"changes_since": 1})
         self.assertEqual(changes["writes"], 1)
+
+    def test_a_query_names_the_terms_it_cannot_search(self):
+        kb = KB(self)
+        kb.write({"changes": [new("observed_fact", "Section a", "The flamingo count is 41.")]})
+        for query in ("a", "A b", "C++", "?!"):
+            with self.subTest(query=query):
+                error = kb.read({"query": query}).get("error", {})
+                self.assertEqual(error.get("code"), "request_invalid")
+                self.assertIn("no searchable term", error["message"])
+        self.assertEqual(kb.read({"query": "a flamingo"})["matches"], 1)
+        self.assertRegex(kb.read({"query": "a heron - B"})["searched"], "terms of one character are not searched: a, b$")
+        self.assertRegex(kb.read({"query": "heron"})["searched"], "prepared evidence$")
+        self.assertEqual(kb.read({"ids": ["FACT-0001"], "query": "a"})["mode"], "ids", "the query is not used here")
 
     def test_orientation_without_task_says_how_to_set_one(self):
         kb = KB(self)
@@ -765,6 +801,26 @@ class LineageAndRankingTest(unittest.TestCase):
                 found = [part["id"] for part in kb.read({"query": query})["results"]]
                 self.assertEqual(found[:2], ["FACT-0001", "FACT-0002"], "the topic outranks the statement")
         self.assertEqual(kb.read({"query": "importing"})["matches"], 2)
+
+    def test_only_a_form_of_the_word_counts_in_full(self):
+        kb = KB(self)
+        kb.write({"changes": [
+            new("observed_fact", "Beta", "The statement is final. The status is green. The panel is static."),
+            new("observed_fact", "Alpha", "The station is open on Monday.")]})
+        results = kb.read({"query": "station"})["results"]
+        self.assertEqual([part["id"] for part in results], ["FACT-0002", "FACT-0001"], "still found, but last")
+        self.assertGreater(results[0]["score"], results[1]["score"])
+        forms = [("importing", "importer"), ("queries", "query"), ("verified", "verification"), ("commits", "committed"),
+                 ("creation", "creators"), ("deployed", "deployments"), ("approved", "approval"), ("takes", "taken"),
+                 ("mentions", "mentioned"), ("notes", "noted")]
+        others = [("station", "statement"), ("station", "status"), ("importing", "importance"), ("reads", "readme"),
+                  ("port", "import")]  # The last one is the lowest strength: inside a word.
+        strengths = kb.engine_script("import json, sys\nfrom fist_kb._engine.kb_read import match_strength\n"
+                                     "print(json.dumps([match_strength(*pair) for pair in json.loads(sys.argv[1])]))",
+                                     json.dumps(forms + others))
+        self.assertEqual(strengths[:len(forms)], [1.0] * len(forms))
+        self.assertEqual(strengths[len(forms):], [strengths[-1]] * len(others))
+        self.assertTrue(0 < strengths[-1] < 0.5)
 
     def test_many_matching_log_entries_do_not_swamp(self):
         kb = KB(self)
@@ -1092,6 +1148,32 @@ class RefusalHintTest(unittest.TestCase):
             self.assertEqual(shown, {"status": {"id": "TASK-0001", "status": "completed"}})
         self.committed(kb, shown)
 
+    def test_a_malformed_hash_or_size_of_a_url_source_is_a_request_error(self):
+        kb = KB(self)
+        locator = {"type": "url", "url": "https://example.com/data"}
+        for field, values in (("sha256", ("abc", "", "sha256:" + "a" * 64, 5, ["a" * 64])),
+                              ("size_bytes", (-1, True, 1.5, "12", {"any": "object"}))):
+            for number, value in enumerate(values):
+                with self.subTest(field=field, value=value):
+                    before = kb.state_bytes()
+                    given = {"locator": {"type": "url", "url": f"https://example.com/{field}/{number}"}, field: value}
+                    result = kb.write({"changes": [new("observed_fact", "A", "a"), {"source": given}]})
+                    self.assertEqual(result["outcome"], "not_written", result)
+                    self.assertEqual((result["error"]["code"], result["error"]["change"]), ("value_invalid", 1))
+                    self.assertIn(field, result["error"]["message"])
+                    self.assertIn(f"or leave {field} out", result["error"]["hint"])
+                    self.assertEqual(kb.state_bytes(), before)
+        stored = self.committed(kb, {"source": {"locator": locator, "sha256": "ab" * 32, "size_bytes": 0}})
+        stored = stored["changes"][0]
+        self.assertEqual((stored["sha256"], stored["size_bytes"]), ("AB" * 32, 0))
+        # A KB in which an earlier version stored such a size stays valid and writable.
+        sources = json.loads(kb.state_bytes()["sources.json"])
+        sources["sources"][0]["size_bytes"] = {"any": "object"}
+        kb.import_state("sources.json", json.dumps(sources).encode())
+        self.assertTrue(kb.cli("admin", "validate")["ok"])
+        self.committed(kb, new("observed_fact", "A", "a", sources=["SRC-0001"]))
+        self.assertEqual(kb.read({"ids": ["SRC-0001"]})["results"][0]["source"]["size_bytes"], {"any": "object"})
+
     def test_a_missing_revision_is_explained_without_naming_the_current_one(self):
         kb = KB(self)
         kb.write({"changes": [new("task", "Task", "Synthetic")]})
@@ -1146,6 +1228,24 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(undocumented, [])
         self.assertIn(f"at most {schema['limits']['statement']:,} B", text)
         self.assertIn(f"at most {schema['limits']['log_text']:,} B", text)
+
+    def test_every_place_names_the_same_version(self):
+        def load(name: str) -> dict:
+            text = (ROOT / name).read_text(encoding="utf-8")
+            return json.loads(text) if name.endswith(".json") else tomllib.loads(text)
+
+        project = load("pyproject.toml")["project"]
+        versions = {name: load(name)["version"] for name in (
+            "plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "src/fist_kb/_manifest.json")}
+        versions["uv.lock"] = next(row["version"] for row in load("uv.lock")["package"] if row["name"] == project["name"])
+        versions["PROVENANCE.json"] = load("PROVENANCE.json")["patch_releases"][-1]["version"]
+        versions["__init__.py"] = re.search(r'^__version__ = "(.+)"$', (PACKAGE / "__init__.py").read_text("utf-8"), re.M)[1]
+        versions["CHANGELOG.md"] = re.search(r"^## (\S+)", (ROOT / "CHANGELOG.md").read_text("utf-8"), re.M)[1]
+        versions[".claude-plugin/marketplace.json"] = load(".claude-plugin/marketplace.json")["plugins"][0]["version"]
+        # The Codex marketplace names no version today; if it gets one, it must agree too.
+        versions[".agents/plugins/marketplace.json"] = load(".agents/plugins/marketplace.json")["plugins"][0].get(
+            "version", project["version"])
+        self.assertEqual(versions, dict.fromkeys(versions, project["version"]))
 
     def test_the_source_distribution_carries_what_the_readme_links_to(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
