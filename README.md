@@ -4,9 +4,13 @@
 
 Fist KB helps agents remember the decisions, facts and context that matter across sessions. It focuses on a simple job: keeping useful knowledge organised and making it easy to find when it is needed. Knowledge lives in readable local files, with a small set of tools for saving, finding and updating it.
 
-## What's new in 0.4.4
+## What's new in 0.4.5
 
-The Windows installer now works in project folders with non-ASCII characters in their path when it has to prepare its own Python. Since 0.4.3 you can browse a KB in your browser with an optional, read-only [KB viewer](#kb-viewer). It is off until you turn it on. Existing 0.4.x KBs can be used directly. **Upgrading the plugin from 0.4.1 or earlier requires `uv` on your client’s PATH.** [Changelog](CHANGELOG.md)
+- **Your KB stays whole.** Earlier versions could leave a KB unusable when another program had one of its files open during a write on Windows, or when a saved text contained an invisible line separator. Both are fixed, and [`admin recover`](docs/USAGE.md#outcomes-and-recovery) can repair a KB after an interrupted write.
+- **Saving is easier for agents.** `kb_write` takes simple calls with plain values, such as `do: log`, and a refused call says what to send instead.
+- **Prepared evidence is safer and more accurate:** better redaction, text encodings and spreadsheet statistics. Evidence that you prepared earlier keeps its old text until you [upgrade it](docs/EVIDENCE.md#prepare-and-retrieve-registered-evidence).
+
+Existing 0.4.x KBs can be used directly, so upgrading is recommended for everyone. **Upgrading the plugin from 0.4.1 or earlier requires `uv` on your client’s PATH.** [Changelog](CHANGELOG.md)
 
 ## Install as a plugin
 
@@ -69,7 +73,7 @@ The session-start hook loads the selected KB's orientation (its core and current
 - **Keeps useful context:** decisions, findings, corrections and the evidence behind them.
 - **Finds the right detail:** topic routes, keyword search and individual record lookups, paged so large results never fail.
 - **Preserves distinctions:** facts, claims and recommendations retain their sources and uncertainty.
-- **Makes changes checkable:** each update is saved in one step and echoed back, replaced values stay in the record's history, and revision checks catch conflicting changes. An optional preview is available.
+- **Makes changes checkable:** each update is saved completely or not at all and echoed back, replaced values stay in the record's history, and revision checks catch conflicting changes. An optional preview is available.
 - **Fits your workflow:** Claude Code and Codex plugins, plus a Python API and command-line interface.
 
 No model dependency or vector database is required. Agents explicitly choose what to record; conversations are not automatically captured.
@@ -110,7 +114,7 @@ uv run --locked python -m unittest discover -s tests -v
 uv run --locked python scripts/build_release.py
 ```
 
-The plugin launcher uses Python and uv. When tkinter is available on a desktop, setup can open a folder picker. You can also give the agent the path directly. Version 0.4.4 was tested on Windows and Ubuntu under WSL. Native macOS testing is pending. [Validation results](VALIDATION.md)
+The plugin launcher uses Python and uv. When tkinter is available on a desktop, setup can open a folder picker. You can also give the agent the path directly. Version 0.4.5 was tested on Windows and Ubuntu under WSL. Native macOS testing is pending. [Validation results](VALIDATION.md)
 
 [Usage and data format](docs/USAGE.md) · [Client integration](docs/INTEGRATIONS.md)
 

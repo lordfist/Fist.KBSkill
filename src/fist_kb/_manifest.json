@@ -1,11 +1,11 @@
 {
   "format": 1,
   "package": "fist-kb",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "files": {
     "__init__.py": {
       "bytes": 84,
-      "sha256": "638D9BCA85746675861D0B14B06FCFCB8ECCEAC4BE5252B9E847C6F6DBEDEF63"
+      "sha256": "A461924FEF9585FF692A4CD03F6181F6D71F6211AD006152EF70D743502D0A71"
     },
     "__main__.py": {
       "bytes": 49,

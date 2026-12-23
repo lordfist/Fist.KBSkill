@@ -99,6 +99,17 @@
         "Prepare and find the installer's private Python in non-ASCII Windows project paths, independent of the console code page."
       ],
       "state_format_changed": false
+    },
+    {
+      "version": "0.4.5",
+      "changes": [
+        "Keep the state whole when a commit is interrupted or a file is held open; finish or undo an interrupted commit with admin recover --apply.",
+        "Read and write texts with U+0085, U+2028 and U+2029.",
+        "Add the short form of kb_write (do: log, update, new), clearer refusals and task reminders; take over operation hints from the Seed v08 source of 2026-11-07.",
+        "Repair redaction, decoding, coverage claims and statistics of prepared evidence (preparer version 4).",
+        "Repair paging of long titles, word forms, quote clipping, migration limits and setup with a damaged or foreign selection."
+      ],
+      "state_format_changed": false
     }
   ]
 }

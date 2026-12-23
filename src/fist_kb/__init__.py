@@ -1,4 +1,4 @@
 """Fist KB: inspectable persistent knowledge for agents."""
 
-__version__ = "0.4.4"
+__version__ = "0.4.5"
 

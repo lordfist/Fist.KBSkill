@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.4.5
+
+A repair release after a user's detailed review of 0.4.2 and our own reviews, with an easier way to write. The knowledge format is unchanged: no migration, and 0.4.x versions read each other's KBs.
+
+**The KB stays whole**
+
+- On Windows, a write could leave the KB unusable (`recovery_required` on every call) when another program, such as a virus scanner, had one of its files open at the wrong moment. A write now waits for such a file, and puts the old files back when it cannot finish.
+- A text with an invisible line separator (U+2028, U+2029 or U+0085, common in text copied from web pages) made a KB unreadable. It is stored safely now, and a KB that such a text broke works again with this version.
+- `admin recover --apply` finishes or undoes a write that was killed halfway, from the files it left. It also repairs a KB that 0.4.2 to 0.4.4 left broken by an open `core.json`.
+- Parallel writes queue up for up to 10 seconds instead of being refused, and a read waits for a write under way instead of reporting damage.
+- A failed `prepare` keeps the earlier prepared evidence. `set` with `null` can no longer remove fields that only the tool sets, such as `created_by`.
+
+**Easier writing**
+
+- `kb_write` has a short form for one job on one record, with plain values and no nested JSON: `do` is `log`, `update` or `new`, for example `{"do": "update", "id": "TASK-0001", "expect_revision": 41, "next": "...", "log": "..."}`. The plugin offers it as the tool's own arguments. The form with `changes` stays for everything else. See [Write](docs/USAGE.md#write).
+- A refused write says what to send instead: the right word, place or form, with a valid example. A `new` record whose `origin` has the wrong form is refused; earlier versions silently dropped it.
+- A log entry no longer makes the next change of the same record `stale_target`. `previous_revisions` in the answer shows whether someone else changed a record in between.
+- The first page of orientation has `reminders` when the current task is already finished, or when tasks had no update for 21 days.
+
+**Prepared evidence**
+
+- Redaction covers DOCX headings and CSV/ODS column names, `DB_PASSWORD=...`, quoted keys, IP addresses before a full stop and all UUIDs. It still catches common patterns only.
+- Text files in a Windows code page such as cp1250 are no longer read as UTF-16 or with the wrong letters. Code and text keep their indentation.
+- ODS statistics use the stored numbers and count repeated rows. DOCX text in content controls, tracked changes, text boxes and the Strict format is read.
+- A result that did not read everything says so: `partial`, with the reason in the coverage. Damaged files give a JSON error instead of a traceback, and document type declarations are always refused.
+- Evidence prepared by an earlier version keeps its old text until you run `prepare SOURCE --upgrade --actor NAME`. `admin validate --deep` lists it, and warns about registered files that are gone.
+
+**Reads, setup and migration**
+
+- Search finds word forms in names such as `csv_import`, and ranks words that only share a beginning (`status` for `station`) last. A query without a searchable word is refused instead of answering "no matches".
+- `kb_setup` with `replace=true` repairs a damaged or foreign `.fist-kb.json` and keeps a copy. A moved KB is explained instead of asking for setup again. The result has a `git_note` when Git could commit the KB or the selection file.
+- A long purpose or owner with non-ASCII letters no longer stops a migration from 0.3.x, and every command names such a KB as one to migrate instead of a damaged one.
+
 ## 0.4.4
 
 - On Windows, `install.ps1` can prepare its private Python in a project path with non-ASCII characters, such as `č`, whatever the console code page. The installed `fist-kb.cmd` and `open-kb-viewer.cmd` find that Python too.
