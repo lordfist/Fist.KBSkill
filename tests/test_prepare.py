@@ -240,6 +240,35 @@ class ArchiveTest(ParserTest):
         rows, _, _ = self.parse(ods(self.folder / "nested.ods", ods_row("name") + group("table-row-group", ods_row(nested))))
         self.assertEqual((rows[0]["data"]["headers"], rows[0]["data"]["material_data_rows"]), (["name"], 1))
 
+    def test_ods_statistics_use_stored_numbers_not_their_display(self):
+        comment = "<office:annotation><text:p>checked 99</text:p></office:annotation>"
+        digits = "1234567890" * 4
+
+        def cell(text: str, kind: str = "", stored: str = "", inner: str = "") -> str:
+            kind = f' office:value-type="{kind}"' if kind else ""
+            stored = f' office:value="{stored}"' if stored else ""
+            text = f"<text:p>{text}</text:p>" if text else ""
+            return f"<table:table-cell{kind}{stored}>{inner}{text}</table:table-cell>"
+
+        amounts = [cell("1.234", "float", "1234"), cell("3,5", "float", "3.5"), cell("12,50 €", "currency", "12.5"),
+                   cell("45 %", "percentage", "0.45"), cell("2", "float", "2", comment), cell("", "float", "1"),
+                   cell("7", "float"), cell("8", "float", "NaN")]  # the last two have no usable stored value
+        others = [cell("2024", "date"), cell("12", "time"), cell("1", "boolean"), cell("5", "string"), cell("", inner=comment)]
+        others += [cell("x")] * (len(amounts) - len(others))
+        ids = [cell("1,23E+39", "float", digits)] + [cell("7", "float", "7")] * (len(amounts) - 1)
+        rows = ods_row("amount", "other", "user_id") + "".join(
+            f"<table:table-row>{''.join(cells)}</table:table-row>" for cells in zip(amounts, others, ids))
+        rows, coverage, counts = self.parse(ods(self.folder / "numbers.ods", rows))
+        amount, other, user = rows[0]["data"]["columns"]
+        self.assertEqual((amount["nonempty"], amount["numeric_count"]), (8, 8))
+        self.assertEqual({key: round(value, 9) for key, value in amount["numeric_summary"].items()},
+                         {"min": 0.45, "max": 1234, "sum": 1268.45, "mean": 158.55625})
+        self.assertEqual((other["nonempty"], other["missing"], other["numeric_count"]), (7, 1, 1))
+        self.assertEqual(other["numeric_summary"]["sum"], 5, "only the text cell, as before")
+        self.assertEqual((user["sensitive_name"], "numeric_summary" in user), (True, False))
+        self.assertEqual(counts, {"long_value": 1}, "a stored value is checked even when its display is rounded")
+        self.assertEqual(coverage["unread"], "comments not read: 2")
+
     def test_document_type_declarations_are_refused_by_the_parser(self):
         doctype = '<!DOCTYPE a [<!ENTITY e "expanded">]>'
         for payload in (f"<!--{'x' * 5000}-->{doctype}<a>&e;</a>".encode(), f"{doctype}<a>&e;</a>".encode("utf-16"),
@@ -342,6 +371,22 @@ class PreparationResultTest(unittest.TestCase):
         self.assertEqual((pictures["status"], pictures["level"]), ("partial", "searchable_text"))
         self.assertEqual((textless["status"], textless["level"]), ("partial", "searchable_text"))
         self.assertIn("no text was found in the document body", textless["coverage"]["unread"])
+
+    def test_a_file_without_text_is_not_called_read(self):
+        kb = KB(self)
+        files = {"app.html": "<html><body><div id='app'></div><script>draw()</script></body></html>",
+                 "zeros.txt": "\0" * 9, "empty.txt": "", "blank.html": "\ufeff \r\n"}
+        for name, text in files.items():
+            (kb.root / name).write_bytes(text.encode())
+        self.register(kb, *(kb.root / name for name in files))
+        self.assertEqual(self.prepare(kb, *(f"SRC-000{number}" for number in range(1, 5)))["outcome"], "committed")
+        for number in (1, 2):
+            prep = self.preparation(kb, number)
+            self.assertEqual(prep["status"], "partial")
+            self.assertIn("no text was found in the document body", prep["coverage"]["unread"])
+        for number in (3, 4):  # nothing was missed, and the coverage says that there is nothing
+            prep = self.preparation(kb, number)
+            self.assertEqual((prep["status"], prep["coverage"]["content"]), ("prepared", "none; the file is empty"))
 
     def test_viewer_shows_a_partial_preparation_as_prepared_but_incomplete(self):
         # The page's behaviour needs a browser; this keeps its texts, colours and filter in step with the statuses.

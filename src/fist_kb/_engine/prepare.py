@@ -435,7 +435,6 @@ def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list
         root = word_part(archive, "word/document.xml")
         body = root.find(qname(W_NS, "body"))
         elements = collections.Counter(element.tag for element in root.iter())
-        body_has_text = False
         paragraph_index = 0
         table_index = 0
         pending_paragraphs: list[tuple[int, str, str | None]] = []
@@ -446,7 +445,6 @@ def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list
                 # Any other block that has text is read like a paragraph, so no unknown wrapper can hide it.
                 if child.tag == qname(W_NS, "p") or text:
                     paragraph_index += 1
-                    body_has_text = body_has_text or bool(text)
                     style = word_paragraph_style(child)
                     if style and "heading" in style.casefold() and text:
                         # A label repeated on later rows: redacted, but counted only as the body text it also is.
@@ -469,7 +467,6 @@ def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list
                                 "data": {"cells": cells, "heading": current_heading},
                             }
                         )
-                        body_has_text = body_has_text or any(cells)
                         rows.extend(visual_references(tr, f"table:{table_index}/row:{row_index}", redactions))
             add_text_records(rows, "paragraph", "paragraph", pending_paragraphs, redactions)
 
@@ -516,8 +513,6 @@ def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list
             notes = word_part(archive, "word/comments.xml").findall(qname(W_NS, "comment"))
             if notes:
                 unread.append(f"comments not read: {len(notes)}")
-        if not body_has_text:
-            unread.append("no text was found in the document body; text stored in an unknown form is not read")
         if unread:
             coverage["unread"] = "; ".join(unread)
 
@@ -808,10 +803,11 @@ def numeric(value: str) -> float | None:
 
 def summarize_table_rows(
     headers: list[str],
-    rows: Iterable[tuple[list[str], int]],
+    rows: Iterable[tuple[list[tuple[str, float | None]], int]],
     redactions: collections.Counter[str],
 ) -> tuple[dict[str, Any], int]:
-    """Aggregate (row, repetition) pairs. A repeated row weighs as if it were written out, but is never expanded."""
+    """Aggregate (row, repetition) pairs; a cell is its text and the number it counts as, if any. A repeated row
+    weighs as if it were written out, but is never expanded."""
     column_count = len(headers)
     missing = [0] * column_count
     nonempty = [0] * column_count
@@ -824,12 +820,11 @@ def summarize_table_rows(
         row_count += repeat
         found: collections.Counter[str] = collections.Counter()
         for index in range(column_count):
-            value = row[index] if index < len(row) else ""
+            value, number = row[index] if index < len(row) else ("", None)
             if not value.strip():
                 missing[index] += repeat
                 continue
             nonempty[index] += repeat
-            number = numeric(value)
             if number is not None:
                 numeric_count[index] += repeat
                 products[index].append(number * repeat)
@@ -871,7 +866,8 @@ def prepare_csv(path: Path, redactions: collections.Counter[str]) -> tuple[list[
     except StopIteration:
         headers = []
     try:
-        summary, count = summarize_table_rows(headers, ((row, 1) for row in reader), redactions)
+        rows = (([(value, numeric(value)) for value in row], 1) for row in reader)
+        summary, count = summarize_table_rows(headers, rows, redactions)
     except csv.Error as exc:
         raise PrepareError(f"CSV record parsing failed near physical line {reader.line_num}") from exc
     summary.update({"delimiter": delimiter, "row_count": count})
@@ -895,11 +891,21 @@ ODS_TEXT_NS = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
 ODS_OFFICE_NS = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
 
 
-def ods_cell_text(cell: ET.Element) -> str:
+def ods_cell(cell: ET.Element) -> tuple[str, float | None]:
+    """The text of a cell and the number it counts as. How a number is displayed depends on the format and language of
+    the sheet (1.234 is 1234 in Croatian), so its stored value counts. A date, time or boolean is not a number."""
     parts: list[str] = []
     for paragraph in cell.iter(qname(ODS_TEXT_NS, "p")):
         parts.append("".join(paragraph.itertext()))
-    return clean_text(" ".join(parts))
+    text = clean_text(" ".join(parts))
+    kind = cell.attrib.get(qname(ODS_OFFICE_NS, "value-type"))
+    stored = cell.attrib.get(qname(ODS_OFFICE_NS, "value"), "") if kind in {"float", "currency", "percentage"} else ""
+    number = numeric(stored)
+    if number is None:
+        return text, None if kind in {"date", "time", "boolean"} else numeric(text)
+    # A number that is stored but not displayed is content too. One long enough for a secret pattern (40 digits) is
+    # checked as stored, because its display may be rounded.
+    return stored if not text or len(stored) >= 40 else text, number
 
 
 ODS_ROW_GROUPS = {qname(ODS_TABLE_NS, name) for name in ("table-header-rows", "table-row-group", "table-rows")}
@@ -934,6 +940,11 @@ def prepare_ods(path: Path, redactions: collections.Counter[str]) -> tuple[list[
     archive_info = archive_preflight(path)
     with zipfile.ZipFile(path, "r") as archive:
         root = parse_xml(safe_xml_bytes(archive, "content.xml"), "content.xml")
+    comments = list(root.iter(qname(ODS_OFFICE_NS, "annotation")))
+    for comment in comments:  # inside a cell, but not part of its content; what follows one in a text is
+        tail = comment.tail
+        comment.clear()
+        comment.tail = tail
     rows: list[dict[str, Any]] = []
     sheet_count = 0
     total_logical_rows = 0
@@ -942,7 +953,7 @@ def prepare_ods(path: Path, redactions: collections.Counter[str]) -> tuple[list[
         sheet_count += 1
         name = sheet.attrib.get(qname(ODS_TABLE_NS, "name"), f"Sheet{sheet_count}")
         hidden = sheet.attrib.get(qname(ODS_TABLE_NS, "display")) == "false"
-        material_rows: list[tuple[list[str], int]] = []
+        material_rows: list[tuple[list[tuple[str, float | None]], int]] = []
         logical_rows = 0
         formula_count = 0
         for row in ods_rows(sheet):
@@ -950,42 +961,40 @@ def prepare_ods(path: Path, redactions: collections.Counter[str]) -> tuple[list[
             # spreadsheet, as one repeated row. Count it arithmetically; never expand it.
             row_repeat = ods_repetition(row, "number-rows-repeated", 10_000_000, name)
             logical_rows += row_repeat
-            values: list[str] = []
+            values: list[tuple[str, float | None]] = []
             pending_blanks = 0
             for cell in list(row):
                 if cell.tag not in {qname(ODS_TABLE_NS, "table-cell"), qname(ODS_TABLE_NS, "covered-table-cell")}:
                     continue
                 col_repeat = ods_repetition(cell, "number-columns-repeated", 100_000, name)
-                value = ods_cell_text(cell)
+                value = ods_cell(cell)
                 if qname(ODS_TABLE_NS, "formula") in cell.attrib:
                     formula_count += col_repeat * row_repeat
-                if value:
+                if value[0]:
                     extent = len(values) + pending_blanks + col_repeat
                     if extent > MAX_ODS_ROW_CELLS or material_cells + extent > MAX_ODS_MATERIAL_CELLS:
                         raise PrepareError(
                             "ODS material cell limit exceeded: "
                             f"row limit {MAX_ODS_ROW_CELLS}, document limit {MAX_ODS_MATERIAL_CELLS}"
                         )
-                    values.extend([""] * pending_blanks)
+                    values.extend([("", None)] * pending_blanks)
                     pending_blanks = 0
                     values.extend([value] * col_repeat)
                 else:
                     # Empty prefixes/interior cells still occupy columns. Trailing
                     # unused spreadsheet cells need no allocation.
                     pending_blanks += col_repeat
-            while values and not values[-1]:
-                values.pop()
             if values:
                 material_rows.append((values, row_repeat))
                 material_cells += len(values)
             if len(material_rows) > 100_000:
                 raise PrepareError(f"ODS sheet has too many material rows: {name!r}")
         total_logical_rows += logical_rows
-        headers, header_repeat = material_rows[0] if material_rows else ([], 1)
+        header_row, header_repeat = material_rows[0] if material_rows else ([], 1)
         data_rows = material_rows[1:]
         if header_repeat > 1:  # one of the equal rows is the header, the others are data
-            data_rows.insert(0, (headers, header_repeat - 1))
-        summary, material_count = summarize_table_rows(headers, data_rows, redactions)
+            data_rows.insert(0, (header_row, header_repeat - 1))
+        summary, material_count = summarize_table_rows([text for text, _ in header_row], data_rows, redactions)
         summary.update(
             {
                 "sheet": redact_text(name, redactions),
@@ -1009,6 +1018,7 @@ def prepare_ods(path: Path, redactions: collections.Counter[str]) -> tuple[list[
         "raw_rows": "not retained",
         "formulas": "counted as inert text; not evaluated",
         "external_data": "not refreshed or followed",
+        **({"unread": f"comments not read: {len(comments)}"} if comments else {}),
     }
 
 
@@ -1251,6 +1261,13 @@ def bounded_rows(row: dict[str, Any]) -> list[dict[str, Any]]:
     return output
 
 
+def has_body_content(row: dict[str, Any]) -> bool:
+    """Whether a row holds content of the body: not of a header or note, an inventory, or an empty table."""
+    values = {"table_row": "cells", "table_summary": "columns", "sheet_summary": "columns"}.get(row["type"])
+    return any(row["data"][values]) if values else row["type"] in {
+        "paragraph", "page_text", "html_block", "text_chunk", "code_chunk"}
+
+
 def duplicates(values: Iterable[str]) -> list[str]:
     seen, repeated = set(), []
     for value in values:
@@ -1278,6 +1295,14 @@ def make_prepared(
     after = store.sha256_file(path)
     if after != before:
         raise PrepareError(f"source changed during preparation: {source['source_id']}")
+    if not any(has_body_content(row) for row in content_rows):
+        # Nothing was found: either there is nothing (white space or a byte-order mark at most), or it was not read.
+        if path.read_bytes().strip(b"\xef\xbb\xbf\xff\xfe \t\r\n"):
+            coverage["unread"] = "; ".join(filter(None, (
+                coverage.get("unread"),
+                "no text was found in the document body; text stored in an unknown form is not read")))
+        else:
+            coverage["content"] = "none; the file is empty"
     summary = redact_text(str(source.get("summary", "")), redactions)
     meta = {
         "type": "meta",
