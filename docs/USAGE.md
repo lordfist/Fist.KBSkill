@@ -100,7 +100,7 @@ Search is lexical: try the specific name or configuration and useful alternate w
 
 ## Records
 
-Every record has `id` (allocated by the tool), `kind`, `status`, `title` (at most 200 B) and `statement` (at most 3,000 B, the current answer). Optional for every kind: `topics` (route membership and tags), `related` (record IDs), `sources` (source IDs), `origin` (where the content came from: `type` plus optional `by`, `at`, `channel`, `reason`) and `resolution` (`{"note": ..., "ids": [...]}`, at most 1,000 B). Automatic: `created_at`, `created_by` (the writer who stored it), `updated_at`, `created_rev`, `updated_rev`, `superseded_by`, `supersedes`.
+Every record has `id` (allocated by the tool), `kind`, `status`, `title` (at most 200 B) and `statement` (at most 3,000 B, the current answer). Optional for every kind: `topics` (route membership and tags), `related` (record IDs), `sources` (source IDs), `origin` (where the content came from: an object with `type` plus optional `by`, `at`, `channel`, `reason`; without it the kind's usual type is recorded, and any other form is refused) and `resolution` (`{"note": ..., "ids": [...]}`, at most 1,000 B). Automatic: `created_at`, `created_by` (the writer who stored it), `updated_at`, `created_rev`, `updated_rev`, `superseded_by`, `supersedes`.
 
 | Kind | Prefix | Statuses | Extra fields |
 | --- | --- | --- | --- |
@@ -225,7 +225,7 @@ Non-committed outcomes carry `detail.write_outcome` with the stage, replaced fil
 
 ## Errors
 
-Errors come as `{"ok": false, "outcome": "not_written", "error": {"code", "message", "hint", ...}}` for writes and `{"ok": false, "error": {...}}` otherwise.
+Errors come as `{"ok": false, "outcome": "not_written", "error": {"code", "message", "hint", ...}}` for writes and `{"ok": false, "error": {...}}` otherwise. A write hint names the likely word, place or form for a common slip (`done` for `completed`, a request key inside a change, one ID where a list is needed). It is only a suggestion: the refused request is never repaired or partly executed, so send the corrected call yourself.
 
 | Code | Meaning and what to do |
 | --- | --- |

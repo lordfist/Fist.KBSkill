@@ -891,6 +891,177 @@ class DiagnosticRegressionTests(unittest.TestCase):
         self.assertEqual(kb.write({**different, "request_id": "new-id"})["outcome"], "committed")
 
 
+class OperationShapeHintTest(unittest.TestCase):
+    """Diagnostic wrappers never execute or rewrite the caller's malformed request."""
+
+    def test_unique_and_ambiguous_shapes_are_bounded_diagnostics_only(self):
+        kb = KB(self)
+        kb.write({"changes": [new("task", "Existing task", "Retain its state.")]})
+        before = kb.state_bytes()
+        cases = [
+            ({"id": "TASK-0001", "fields": {"next": "Wait"}}, "set"),
+            ({"id": "TASK-0001", "text": "PRIVATE_PAYLOAD" * 4000}, "log"),
+            ({"kind": "task", "title": "Title", "statement": "Statement"}, "new"),
+            ({"id": "TASK-0001", "status": "completed"}, "status"),
+            ({"op": "log", "id": "TASK-0001", "fields": {"next": "Still set"}}, "set"),
+            ({"id": "TASK-0001", "fields": {"next": "Wait"}, "text": "Ambiguous"}, None),
+            ({"kind": "task", "title": "New?", "id": "TASK-0001", "status": "completed"}, None),
+            ({"op": "set"}, None), ({"new": {}, "log": {}}, None), ({"frobnicate": {}}, None), ([], None),
+        ]
+        signatures = {"set": ("id", "fields"), "log": ("id", "text"),
+                      "new": ("kind", "title"), "status": ("id", "status")}
+        for change, verb in cases:
+            with self.subTest(verb=verb):
+                result = kb.write({"changes": [new("observed_fact", "Prefix", "Must not publish."), change],
+                                   "request_id": "shape-retry"})
+                self.assertEqual((result["outcome"], result["error"]["code"]), ("not_written", "operation_invalid"), result)
+                hint = result["error"]["hint"]
+                if verb is None:
+                    self.assertIn("No unique operation wrapper", hint)
+                    self.assertNotIn('{"log":', hint)
+                else:
+                    self.assertIn('{"' + verb + '":', hint)
+                    for key in signatures[verb]:
+                        self.assertIn(key, hint)
+                if isinstance(change, dict) and "op" in change:
+                    self.assertIn("stray 'op'", hint)
+                self.assertNotIn("PRIVATE_PAYLOAD", hint)
+                self.assertLess(len(hint.encode("utf-8")), 512)
+                self.assertLess(len(json.dumps(result).encode("utf-8")), 2048)
+                self.assertEqual(kb.state_bytes(), before)
+        corrected = {"changes": [{"log": {"id": "TASK-0001", "text": "Explicit correction by caller."}}],
+                     "request_id": "shape-retry"}
+        first = kb.write(corrected)
+        self.assertEqual(first["outcome"], "committed", first)
+        committed = kb.state_bytes()
+        repeated = kb.write(corrected)
+        self.assertTrue(repeated["repeated"], repeated)
+        self.assertEqual(repeated["revision"], first["revision"])
+        self.assertEqual(kb.state_bytes(), committed)
+
+    def test_stringified_changes_array_is_not_parsed_or_executed(self):
+        kb = KB(self)
+        before = kb.state_bytes()
+        for changes in (json.dumps([new("task", "Not created", "Encoded as a string.")]), "not JSON"):
+            result = kb.write({"changes": changes})
+            self.assertEqual((result["outcome"], result["error"]["code"]), ("not_written", "request_invalid"), result)
+            self.assertEqual(result["error"]["message"], "changes must be a JSON array, not a string")
+            self.assertEqual(kb.state_bytes(), before)
+
+    def test_a_request_key_inside_a_change_is_sent_beside_changes(self):
+        kb = KB(self)
+        kb.write({"changes": [new("task", "Task", "Synthetic")]})
+        before = kb.state_bytes()
+        change = {"set": {"id": "TASK-0001", "fields": {"next": "x"}}}
+        cases = [({**change, "expect_revision": 2}, "operation_invalid", "expect_revision"),
+                 ({"log": {"id": "TASK-0001", "text": "x", "by": "Agent"}}, "operation_invalid", "by"),
+                 ({"core": {"current_task": "TASK-0001", "preview": True}}, "operation_invalid", "preview"),
+                 (new("observed_fact", "A", "a", request_id="r"), "field_not_allowed", "request_id"),
+                 ({"set": {"id": "TASK-0001", "fields": {"note": "why"}}}, "field_not_allowed", "note"),
+                 ({"status": {"id": "TASK-0001", "status": "completed", "by": "Agent"}}, "operation_invalid", "by")]
+        for change, code, key in cases:
+            with self.subTest(change=change):
+                error = kb.write({"changes": [change]})["error"]
+                self.assertEqual(error["code"], code)
+                self.assertRegex(error["hint"], key + r' belongs beside changes, .*\{"changes": \[\.\.\.\], "' + key + '": ')
+        self.assertEqual(kb.state_bytes(), before)
+
+
+class RefusalHintTest(unittest.TestCase):
+    """A refusal alone is enough for the next call to succeed, and never names what the schema does not have."""
+
+    def refused(self, kb: KB, change: dict, code: str) -> str:
+        before = kb.state_bytes()
+        result = kb.write({"changes": [change]})
+        self.assertEqual((result["outcome"], result["error"]["code"]), ("not_written", code), result)
+        self.assertEqual(kb.state_bytes(), before)
+        return result["error"]["hint"]
+
+    def committed(self, kb: KB, change: dict) -> dict:
+        result = kb.write({"changes": [change]})
+        self.assertEqual(result["outcome"], "committed", result)
+        return result
+
+    def test_every_suggested_name_exists_in_the_schema(self):
+        words = KB(self).engine_script(
+            "import json\nfrom fist_kb._engine import kb_write as w\n"
+            "print(json.dumps([w.LIKELY, w.KIND_MEANS, sorted(w.ORIGIN_KEYS)]))\n")
+        table, means, origin_keys = words
+        schema = json.loads((PACKAGE / "_engine" / "kb_schema.json").read_text(encoding="utf-8"))
+        statuses = {status for spec in schema["kinds"].values() for status in spec["statuses"]}
+        for name, allowed in (("kind", set(schema["kinds"])), ("status", statuses), ("origin", set(schema["origin_types"]))):
+            self.assertEqual({target for targets in table[name].values() for target in targets} - allowed, set(), name)
+        self.assertEqual(set(table), {"kind", "status", "origin"})
+        self.assertEqual(set(means) - set(schema["kinds"]), set())
+        self.assertEqual({kind for kinds in table["kind"].values() if len(kinds) > 1 for kind in kinds} - set(means), set())
+        for spec in schema["kinds"].values():
+            for word, targets in table["status"].items():
+                self.assertLessEqual(len(set(targets) & set(spec["statuses"])), 2, word)
+        self.assertEqual(origin_keys, ["at", "by", "channel", "reason", "type"])
+
+    def test_origin_in_any_wrong_form_is_answered_with_a_complete_example(self):
+        kb = KB(self)
+        for origin, likely in (("The owner, chat", None), ({"type": "user", "by": "Owner"}, "owner_message"),
+                               ({"by": "Owner"}, None), ({"type": "source", "date": "2026-12-21"}, None)):
+            with self.subTest(origin=origin):
+                hint = self.refused(kb, new("observed_fact", "A", "a", origin=origin), "value_invalid")
+                self.assertEqual(re.findall(r"Did you mean (\w+)", hint), [likely] if likely else [])
+                example = json.loads(hint.split("Example: ")[1])
+                stored = self.committed(kb, new("observed_fact", "A", "a", origin=example))["changes"][0]["stored"]
+                self.assertEqual(stored["origin"], example)
+        self.assertEqual(self.committed(kb, new("inference", "A", "a"))["changes"][0]["stored"]["origin"],
+                         {"type": "inference"}, "a missing origin still gets the kind's usual type")
+
+    def test_near_misses_name_the_word_place_or_form_that_works(self):
+        kb = KB(self)
+        kb.write({"changes": [new("task", "Task", "Synthetic"), new("inference", "Conclusion", "Synthetic")]})
+        self.assertIn("Did you mean observed_fact? ", self.refused(kb, new("observation", "A", "a"), "kind_invalid"))
+        both = self.refused(kb, new("finding", "A", "a"), "kind_invalid")
+        self.assertRegex(both, r"observed_fact \(.+\) or inference \(.+\)\? Kinds: ")
+        self.assertRegex(self.refused(kb, new("banana", "A", "a"), "kind_invalid"), "^Kinds: ")
+        self.assertRegex(self.refused(kb, {"status": {"id": "TASK-0001", "status": "done"}}, "status_not_allowed"),
+                         "^Did you mean completed\\? Use one of active, ")
+        self.assertRegex(self.refused(kb, {"status": {"id": "INF-0001", "status": "verified"}}, "status_not_allowed"),
+                         "^Use one of provisional, ")
+        listed = self.refused(kb, {"set": {"id": "INF-0001", "fields": {"basis": "TASK-0001"}}}, "value_invalid")
+        self.committed(kb, {"set": {"id": "INF-0001", "fields": json.loads("{" + listed.split(": ", 1)[1] + "}")}})
+        for tried in ({"fields": {"status": "completed"}}, {"fields": {"status": "done"}}, {"status": "finished"}):
+            code = "field_protected" if "fields" in tried else "operation_invalid"
+            hint = self.refused(kb, {"set": {"id": "TASK-0001", **tried}}, code)
+            shown = json.loads(re.search(r"\{.*\}", hint).group())
+            self.assertEqual(shown, {"status": {"id": "TASK-0001", "status": "completed"}})
+        self.committed(kb, shown)
+
+    def test_a_missing_revision_is_explained_without_naming_the_current_one(self):
+        kb = KB(self)
+        kb.write({"changes": [new("task", "Task", "Synthetic")] * 7})
+        for _ in range(40):
+            revision = kb.write({"changes": [{"log": {"id": "TASK-0001", "text": "x"}}]})["revision"]
+        error = kb.write({"changes": [{"core": {"current_task": "TASK-0001"}}]}, host=False)["error"]
+        self.assertEqual(error["code"], "revision_required")
+        self.assertIn('beside changes, not inside a change: {"changes": [...], "expect_revision": N}', error["hint"])
+        self.assertIn("read it first", error["hint"])
+        self.assertNotIn(str(revision), json.dumps(error))
+
+    def test_hints_never_repeat_a_large_value(self):
+        kb = KB(self)
+        kb.write({"changes": [new("task", "Task", "Synthetic")]})
+        large = "PRIVATE" * 2000
+        for change, code in ((new(large, "A", "a"), "kind_invalid"),
+                             (new("observed_fact", "A", "a", origin=large), "value_invalid"),
+                             (new("observed_fact", "A", "a", origin={"type": large}), "value_invalid"),
+                             (new("observed_fact", "A", "a", origin={"type": "source", large: "x"}), "value_invalid"),
+                             (new("observed_fact", "A", "a", related=large), "value_invalid"),
+                             ({"set": {"id": "TASK-0001", "fields": {"status": large}}}, "field_protected"),
+                             ({"set": {"id": large, "status": "completed"}}, "operation_invalid"),
+                             ({"status": {"id": "TASK-0001", "status": large}}, "status_not_allowed"),
+                             ({"log": {}, large: "x"}, "operation_invalid"),
+                             ({"log": {"id": "TASK-0001", "text": large}}, "field_too_large")):
+            with self.subTest(code=code):
+                self.assertNotIn("PRIVATE", self.refused(kb, change, code))
+                self.assertLess(len(json.dumps(kb.write({"changes": [change]})).encode()), 1024)
+
+
 class ContractTest(unittest.TestCase):
     """docs/USAGE.md must match the schema file and name every error code the package can return."""
 
