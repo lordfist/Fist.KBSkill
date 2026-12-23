@@ -518,13 +518,14 @@ def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list
                             redact_text(word_text(cell), redactions)
                             for cell in tr.findall(qname(W_NS, "tc"))
                         ]
-                        rows.append(
-                            {
-                                "type": "table_row",
-                                "locator": f"table:{table_index}/row:{row_index}",
-                                "data": {"cells": cells, "heading": current_heading},
-                            }
-                        )
+                        if any(cells):
+                            rows.append(
+                                {
+                                    "type": "table_row",
+                                    "locator": f"table:{table_index}/row:{row_index}",
+                                    "data": {"cells": cells, "heading": current_heading},
+                                }
+                            )
                         rows.extend(visual_references(tr, f"table:{table_index}/row:{row_index}", redactions))
             add_text_records(rows, "paragraph", "paragraph", pending_paragraphs, redactions)
 

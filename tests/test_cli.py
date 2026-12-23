@@ -391,12 +391,16 @@ class PublicCliTests(unittest.TestCase):
         inspection = self.native("prepare", "inspect", outside, "--compact", ok=False)
         self.assertFalse(inspection["ok"])
 
+    def kb_files(self):
+        """Without the empty lock file that the first write leaves."""
+        return {path.name for path in self.kb.iterdir()} - {".commit.lock"}
+
     VIEWER = ("kb-viewer.html", "kb-viewer-server.py")
     LAUNCHER = "open-kb-viewer.cmd" if os.name == "nt" else "open-kb-viewer.sh"
 
     def test_viewer_is_off_until_installed(self):
         self.write({"changes": [new(title="No viewer yet")]})
-        self.assertEqual({p.name for p in self.kb.iterdir()}, set(STATE))
+        self.assertEqual(self.kb_files(), set(STATE))
         status = self.native("admin", "viewer", "status")
         self.assertEqual((status["enabled"], status["files"]["kb-viewer-server.py"]), (False, False))
         refused = self.native("admin", "viewer", "refresh", ok=False)
@@ -409,12 +413,12 @@ class PublicCliTests(unittest.TestCase):
         added = {*self.VIEWER, self.LAUNCHER}
         self.assertEqual(sorted(installed["updated"]), sorted(added))
         self.assertEqual(Path(installed["launcher"]), self.kb / self.LAUNCHER)
-        self.assertEqual({p.name for p in self.kb.iterdir()}, {*STATE, *added}, "only this system's launcher")
+        self.assertEqual(self.kb_files(), {*STATE, *added}, "only this system's launcher")
         self.assertTrue((self.kb / "kb-viewer.html").read_bytes().startswith(b"<!doctype html>"))
         written = self.write({"changes": [new(title="Viewer reads the live files")]})
         self.assertEqual(written["outcome"], "committed")
         self.assertNotIn("warnings", written)
-        self.assertEqual({p.name for p in self.kb.iterdir()}, {*STATE, *added}, "a write generates no viewer files")
+        self.assertEqual(self.kb_files(), {*STATE, *added}, "a write generates no viewer files")
         self.assertTrue(self.native("admin", "validate")["ok"])
         self.assertEqual(self.native("admin", "viewer", "refresh")["updated"], [])
         (self.kb / "kb-viewer.html").write_bytes(b"old page")
@@ -422,7 +426,7 @@ class PublicCliTests(unittest.TestCase):
         kept = self.state()
         removed = self.native("admin", "viewer", "remove")
         self.assertEqual(sorted(removed["removed"]), sorted(added))
-        self.assertEqual({p.name for p in self.kb.iterdir()}, set(STATE))
+        self.assertEqual(self.kb_files(), set(STATE))
         self.assertEqual(self.state(), kept)
 
     def test_viewer_launchers_try_this_python_first_and_refresh_keeps_both(self):

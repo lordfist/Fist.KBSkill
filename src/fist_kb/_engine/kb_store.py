@@ -699,9 +699,12 @@ def writing() -> Iterator[None]:
     killed write leaves nothing to clean up. The empty lock file stays; a folder without a v08 KB gets none."""
     global _holds_lock
     try:
-        require_v08(json.loads(patiently(CORE_PATH.read_bytes)))
+        core = json.loads(patiently(CORE_PATH.read_bytes))
+        require_v08(core)
+        if core["binding"]["root"] != str(BINDING_ROOT):
+            raise ValueError("a moved or copied KB, which takes no write")
         handle = open(LOCK_PATH, "ab")
-    except (OSError, ValueError, AttributeError, TypeError):
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
         yield  # No usable KB, or a folder that takes no new file: the write itself says what is wrong.
         return
     with handle:
