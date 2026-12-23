@@ -131,7 +131,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "setup":
                 subparser.add_argument("--mode", choices=["existing", "create", "migrate"], required=True)
                 subparser.add_argument("--folder")
-                subparser.add_argument("--replace", action="store_true")
+                subparser.add_argument("--replace", action="store_true",
+                                       help="Change the saved selection, or replace one that is damaged or belongs to "
+                                            "another folder (the old file is kept as a copy); no KB is deleted")
                 subparser.add_argument("--allow-separate-store", action="store_true",
                                        help="Accept KB.parent as a separate evidence boundary from this project")
                 subparser.add_argument("--by", help="migrate: the name recorded as the migration's writer")

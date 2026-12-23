@@ -12,14 +12,24 @@ import subprocess
 import sys
 import tempfile
 from typing import Any
+import uuid
 
 from .api import KnowledgeBase, kb_format, migration_target
-from .git_privacy import protect_selected_store
+from .git_privacy import git_note, protect_selected_store
 from .initialize import initialize
 from .process import run_captured
 
 CONFIG_NAME = ".fist-kb.json"
 MIGRATION_TIMEOUT = 600
+
+
+class UnusableSelection(ValueError):
+    """A selection file that names no KB for this project: damaged, copied, or left from before the folder moved.
+    Setup may replace it when asked to, keeping a copy; a linked or oversized file stays the user's to resolve."""
+
+    def __init__(self, problem: str):
+        super().__init__(f"The KB selection in {CONFIG_NAME} {problem}. Run setup with replace=true (CLI: --replace) "
+                         "to choose this project's KB again (the old file is kept as a copy), or move the file aside.")
 
 
 def project_path(value: str | Path) -> Path:
@@ -38,14 +48,19 @@ def read_binding(project: str | Path) -> Path | None:
     if not config.exists():
         return None
     if config.is_symlink() or config.stat().st_size > 16384:
-        raise ValueError("The project KB selection is not a small regular configuration file.")
-    data = json.loads(config.read_text("utf-8"))
-    if (not isinstance(data, dict) or data.get("format") != 1
-            or data.get("project") != str(base) or not isinstance(data.get("kb"), str)):
-        raise ValueError("The saved KB selection is invalid or belongs to another project; run setup explicitly.")
+        raise ValueError(f"The project KB selection ({CONFIG_NAME}) is not a small regular configuration file. Setup "
+                         "does not replace it; inspect it and move it aside.")
+    try:
+        data = json.loads(config.read_text("utf-8"))
+    except ValueError as error:
+        raise UnusableSelection(f"is not valid JSON ({error})") from error
+    if not isinstance(data, dict) or data.get("format") != 1 or not isinstance(data.get("kb"), str):
+        raise UnusableSelection("is not a selection this version can read")
+    if data.get("project") != str(base):
+        raise UnusableSelection("belongs to another project or to this project's earlier location")
     root = Path(data["kb"])
     if not root.is_absolute():
-        raise ValueError("The saved KB path must be absolute.")
+        raise UnusableSelection("does not hold an absolute KB path")
     # Keep a missing target inspectable so an explicit replacement can repair the
     # selection without requiring the user to edit configuration by hand.
     return root.resolve()
@@ -74,6 +89,23 @@ def legacy_result(project: Path, root: Path, **extra: Any) -> dict[str, Any]:
                     "that nothing was lost, selects the new KB and leaves the old one unchanged."}
 
 
+def moved_result(root: Path) -> dict[str, Any]:
+    """Name the reason when a KB is refused only because its folder was moved or copied; empty for any other KB."""
+    try:
+        bound = json.loads((root / "core.json").read_bytes().decode("utf-8"))["binding"]["root"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    here = str(root.resolve().parent)
+    if not isinstance(bound, str) or bound == here:
+        return {}
+    return {"code": "kb_bound_elsewhere", "bound_root": bound,
+            "next": f"This KB belongs to the folder {bound} but now lies in {here}. A KB stays bound to its exact "
+                    "parent folder, so a moved or copied one is refused rather than adopted; its files are unchanged. "
+                    "The owner must decide: use the KB at that path (move the folder back if it was moved), or set "
+                    "this folder aside and create a new KB here. Fist KB has no command that rebinds a KB; an agent "
+                    "must not do it by editing core.json."}
+
+
 def status(project: str | Path) -> dict[str, Any]:
     base = project_path(project)
     root = read_binding(base)
@@ -87,7 +119,8 @@ def status(project: str | Path) -> dict[str, Any]:
     return {"ok": checked.get("ok", False), "ready": checked.get("ok", False),
             "project": str(base), "kb_root": str(root), "validation": checked,
             "memory_service_ready": checked.get("ok", False),
-            "workflow_activation": "requires_operating_skill", **storage_scope(base, root)}
+            "workflow_activation": "requires_operating_skill", **storage_scope(base, root),
+            **({} if checked.get("ok", False) else moved_result(root))}
 
 
 # Runs in a child process: a GUI dialog stays off the MCP server's event loop and threads,
@@ -135,7 +168,12 @@ def configure(project: str | Path, mode: str, folder: str | None = None,
     base = project_path(project)
     if mode not in {"existing", "create", "migrate"}:
         raise ValueError("Choose mode 'existing', 'create' or 'migrate'.")
-    previous = read_binding(base)
+    try:
+        previous = read_binding(base)
+    except UnusableSelection:
+        if not replace:
+            raise
+        previous = None
     if mode == "migrate":
         return migrate(base, previous, folder, replace=replace, allow_separate_store=allow_separate_store, by=by)
     selected = folder if folder else choose_directory(
@@ -173,24 +211,44 @@ def configure(project: str | Path, mode: str, folder: str | None = None,
     checked = KnowledgeBase(root).validate()
     if not checked.get("ok", False):
         return {"ok": False, "ready": False, "created": created, "kb_root": str(root),
-                "validation": checked, "error": "Validation failed; the saved selection was not changed."}
+                "validation": checked, "error": "Validation failed; the saved selection was not changed.",
+                **moved_result(root)}
     if not created:
         protect_selected_store(base, root)
-    config = save_selection(base, previous, root)
+    selection = save_selection(base, previous, root)
     return {"ok": True, "ready": True, "project": str(base), "kb_root": str(root.resolve()),
-            "created": created, "selection_file": str(config), "migration_performed": False,
+            "created": created, **selection, "migration_performed": False,
             "validation": checked, "memory_service_ready": True,
             "workflow_activation": "requires_operating_skill", **scope}
 
 
-def save_selection(base: Path, previous: Path | None, root: Path) -> Path:
-    """Write the project's small selection pointer atomically; an unchanged selection is not touched."""
+def keep_copy(base: Path, config: Path) -> Path:
+    """Copy an unusable selection to the project's backup folder, the one the per-project installer also uses."""
+    folder = base / ".fist-kb" / "backup"
+    if folder.resolve() != folder:
+        raise ValueError("Refusing to write a backup through a linked .fist-kb folder.")
+    copy = folder / uuid.uuid4().hex / CONFIG_NAME
+    copy.parent.mkdir(parents=True)
+    # The copy holds local paths. Without a per-project install nothing excludes this folder from Git, so it does.
+    ignore = folder / ".gitignore"
+    if not ignore.exists():
+        ignore.write_bytes(b"*\n")
+    copy.write_bytes(config.read_bytes())
+    return copy
+
+
+def save_selection(base: Path, previous: Path | None, root: Path) -> dict[str, Any]:
+    """Write the project's small selection pointer atomically; an unchanged selection is not touched. Returns the
+    result's selection fields."""
     value = {"format": 1, "project": str(base), "kb": str(root.resolve())}
     config = base / CONFIG_NAME
     # Replacement concerns only this small pointer; knowledge files and existing agent instructions remain untouched.
+    result = {"selection_file": str(config)}
     if previous != root:
         if config.is_symlink():
             raise ValueError("Refusing to replace a linked selection file.")
+        if previous is None and config.exists():
+            result["replaced_selection_copy"] = str(keep_copy(base, config))
         descriptor, name = tempfile.mkstemp(prefix=".fist-kb-", suffix=".tmp", dir=base)
         temporary = Path(name)
         try:
@@ -202,7 +260,7 @@ def save_selection(base: Path, previous: Path | None, root: Path) -> Path:
             os.replace(temporary, config)
         finally:
             temporary.unlink(missing_ok=True)
-    return config
+    return {**result, **git_note(base, root.resolve(), config)}
 
 
 def migrate(base: Path, previous: Path | None, folder: str | None, *, replace: bool,
@@ -219,7 +277,7 @@ def migrate(base: Path, previous: Path | None, folder: str | None, *, replace: b
     elif previous is not None:
         old = previous
     else:
-        raise ValueError("This project has no KB selection. Give the folder of the KB to migrate.")
+        raise ValueError("This project has no usable KB selection. Give the folder of the KB to migrate.")
     old = old.resolve()
     if not (old / "core.json").is_file():
         raise ValueError(f"No KB to migrate at {old}.")
@@ -257,6 +315,8 @@ def migrate(base: Path, previous: Path | None, folder: str | None, *, replace: b
     except subprocess.TimeoutExpired:
         result = {"ok": False, "outcome_unknown": True,
                   "error": {"code": "execution_timeout", "message": "The migration timed out."}}
+    except OSError as error:
+        result = {"ok": False, "error": {"code": "launch_failed", "message": str(error)}}
     except ValueError:
         result = {"ok": False, "error": {"code": "invalid_tool_output", "message": completed.stderr[-2000:]}}
     if not isinstance(result, dict) or result.get("ok") is not True or result.get("published") is not True:
@@ -271,10 +331,10 @@ def migrate(base: Path, previous: Path | None, folder: str | None, *, replace: b
         return {"ok": False, "ready": False, "changed": False, "project": str(base), "old_kb_root": str(old),
                 "kb_root": str(target), "migration": result, "validation": checked,
                 "next": "The migrated KB did not validate; nothing was selected and the old KB is unchanged."}
-    config = save_selection(base, previous, target.resolve())
+    selection = save_selection(base, previous, target.resolve())
     return {"ok": True, "ready": True, "project": str(base), "kb_root": str(target.resolve()),
             "old_kb_root": str(old), "old_kb_changed": False, "created": True, "migration_performed": True,
-            "selection_file": str(config), "migration": result, "validation": checked, "memory_service_ready": True,
+            **selection, "migration": result, "validation": checked, "memory_service_ready": True,
             "workflow_activation": "requires_operating_skill", **scope,
             "next": "Load the working skill and kb_read({}). Review the migration report's navigation_changes and "
                     "task_candidates; create a task record if the work has one. The old KB folder stays as it was "

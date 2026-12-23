@@ -99,7 +99,8 @@ def create_server(root: str | Path | None = None) -> FastMCP:
                        allow_separate_store: bool = False, by: str | None = None) -> CallToolResult:
         """Project mode only: mode 'existing', 'create' or 'migrate'. Omit folder for a desktop folder picker (tell user first).
 
-        Saves the choice for this exact project. replace=true changes an existing selection only when requested.
+        Saves the choice for this exact project. replace=true, only when requested, changes the saved selection or
+        replaces an unusable one. A git_note in the result is for the user: add its lines only if they agree.
         allow_separate_store=true explicitly accepts KB.parent as the evidence boundary when it differs from this
         project; it does not grant access to project sources. 'migrate' (with by = your name, after the user's
         consent) copies a Fist KB 0.3.x KB into a new sibling folder, checks that nothing was lost, selects it and

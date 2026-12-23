@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import kb_store as store
-from .kb_store import KINDS, utc_now
+from .kb_store import KINDS, utc_now, utf8_len
 
 NOTE_ARRAYS = {"resolution_notes", "notes", "history_notes", "correction_notes", "progress_notes"}
 HISTORY_NAMES = {"history", "historical_notes", "previous_versions", "audit_trail", "predecessor_statements"}
@@ -60,6 +60,11 @@ def origin_type(value: Any) -> str:
 def topic_name(tag: str) -> str:
     name = re.sub(r"[^a-z0-9_.-]+", "_", tag.casefold()).strip("_.-")[:store.LIMITS["topic_name"]]
     return name or "untitled"
+
+
+def clipped(text: str, limit: int) -> str:
+    """The text cut to the byte limit, with an ellipsis; the migration record's log keeps the whole old value."""
+    return store.clip_utf8(text, limit - utf8_len("…")) + "…"
 
 
 def canonical(value: Any) -> str:
@@ -257,9 +262,12 @@ class Migration:
         pinned = old_pins[:store.CORE_LIMITS["pinned"]]
         if len(old_pins) > len(pinned):
             navigation["pins_dropped"] = old_pins[len(pinned):]
-        if len(purpose.encode("utf-8")) > store.CORE_LIMITS["purpose"]:
-            purpose = purpose[:300] + "…"
+        if utf8_len(purpose) > store.CORE_LIMITS["purpose"]:
+            purpose = clipped(purpose, store.CORE_LIMITS["purpose"])
             navigation["purpose_clipped"] = True
+        if utf8_len(owner) > store.CORE_LIMITS["owner"]:
+            owner = clipped(owner, store.CORE_LIMITS["owner"])
+            navigation["owner_clipped"] = True
         marker_number = max([int(rid.split("-")[1]) for rid in by_id if rid.startswith("FACT-")], default=0) + 1
         marker = f"FACT-{marker_number:04d}"
         self.records.append({"id": marker, "kind": "observed_fact", "status": "active",
@@ -283,7 +291,7 @@ class Migration:
         records_bytes, journal_bytes = store.jsonl_bytes(self.records), store.jsonl_bytes(self.journal)
         sources_bytes = store.json_bytes(sources)
         core = {"schema": store.CORE_SCHEMA, "revision": 1, "binding": {"root": str(store.BINDING_ROOT)},
-                "purpose": purpose, "owner": owner[:store.CORE_LIMITS["owner"]], "current_task": None, "pinned": pinned,
+                "purpose": purpose, "owner": owner, "current_task": None, "pinned": pinned,
                 "routes": routes,
                 "state_files": {"records": store.sha256_bytes(records_bytes), "journal": store.sha256_bytes(journal_bytes),
                                 "sources": store.sha256_bytes(sources_bytes)},

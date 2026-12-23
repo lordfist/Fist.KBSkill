@@ -5,6 +5,8 @@ from datetime import timedelta
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -67,6 +69,21 @@ class ProjectMcpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([value["results"][0]["statement"] for value in results], ["blue č", "green č"])
             for project in self.projects:
                 self.assertTrue((await self.call(restarted, "kb_status", project=str(project)))["ready"])
+
+    @unittest.skipUnless(shutil.which("git"), "needs Git")
+    async def test_setup_replaces_a_damaged_selection_and_reports_git_visibility(self):
+        project = self.projects[0]
+        subprocess.run(["git", "-C", str(project), "init", "-q"], check=True)
+        (project / ".fist-kb.json").write_text("{", encoding="utf-8")
+        setup = {"project": str(project), "mode": "create", "folder": str(project)}
+        async with self.connection() as session:
+            refused = await session.call_tool("kb_setup", setup)
+            self.assertTrue(refused.isError)
+            self.assertIn("replace=true", refused.structuredContent["error"]["message"])
+            repaired = await self.call(session, "kb_setup", **setup, replace=True)
+            self.assertTrue(repaired["ready"])
+            self.assertEqual(repaired["git_note"]["add"][0]["lines"], ["/.fist-kb.json", "/KnowledgeBase/"])
+            self.assertTrue((await self.call(session, "kb_status", project=str(project)))["ready"])
 
     async def test_a_0_3_kb_is_reported_then_migrated_once_into_a_sibling_folder(self):
         project = self.projects[0]

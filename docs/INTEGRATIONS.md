@@ -23,9 +23,11 @@ For a detailed preview, run the script from a source checkout with Python 3.11+ 
 
 ### Git privacy
 
-Inside a Git worktree the per-project installer adds local patterns to Git’s `info/exclude`. They protect the runtime, selection, selected data directory, and machine-specific settings generated for the enabled hosts. Setup also protects a newly chosen or migrated store. Local exclusions survive uninstall so remaining knowledge stays private. Git worktrees belonging to the same repository can share those exclusions. Each clone needs its own setup. When adding Git to a project later, rerun the installer.
+Inside a Git worktree the per-project installer adds local patterns to Git’s `info/exclude`. They protect the runtime, selection, selected data directory, and machine-specific settings generated for the enabled hosts. In a project installed this way, setup also protects a newly chosen or migrated store. Local exclusions survive uninstall so remaining knowledge stays private. Git worktrees belonging to the same repository can share those exclusions. Each clone needs its own setup. When adding Git to a project later, rerun the installer.
 
 Use `--share-kb` to remove this installer’s exclusion for the selected data folder. The choice persists on reinstall. Use `--private-kb` to restore it. Existing Git rules still apply. The installer refuses a private KB already tracked by Git and refuses to insert machine paths into tracked host settings. Use a marketplace install if your team tracks its client configuration. No command untracks files or rewrites history.
+
+With the plugin or the CLI alone, setup changes no Git settings. If the chosen KB or `.fist-kb.json` lies in a Git work tree and is neither ignored nor tracked, the setup result carries a `git_note`: the repository's exclude file (normally `.git/info/exclude`) and the exact lines that would keep these files out of commits. The agent passes it on and adds the lines only if the user agrees. The note is only advice: without Git or a repository, or when Git does not answer, setup finishes without it.
 
 ## Install from GitHub as a plugin
 
@@ -130,7 +132,7 @@ Project mode ignores inherited `FIST_KB_ROOT` and exposes:
 
 The [usage reference](USAGE.md) defines both request objects; the MCP schema alone describes them only as JSON objects.
 
-The agent performs the optional project-entry edit with the host's normal file tools, only after consent. Cancellation of a folder picker is a no-op. Changing a selection needs explicit replacement; neither KB is deleted. Keep `.fist-kb.json` out of shared commits because it contains local paths.
+The agent performs the optional project-entry edit with the host's normal file tools, only after consent. Cancellation of a folder picker is a no-op. Changing a selection needs explicit replacement (`replace=true`, CLI `--replace`); neither KB is deleted. The same option replaces a selection that is damaged or belongs to another folder, and keeps the old file under `.fist-kb/backup/`. Keep `.fist-kb.json` out of shared commits because it contains local paths.
 
 ## Direct MCP and fixed bindings
 
