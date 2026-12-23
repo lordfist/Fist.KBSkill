@@ -1084,14 +1084,12 @@ class RefusalHintTest(unittest.TestCase):
 
     def test_a_missing_revision_is_explained_without_naming_the_current_one(self):
         kb = KB(self)
-        kb.write({"changes": [new("task", "Task", "Synthetic")] * 7})
-        for _ in range(40):
-            revision = kb.write({"changes": [{"log": {"id": "TASK-0001", "text": "x"}}]})["revision"]
+        kb.write({"changes": [new("task", "Task", "Synthetic")]})
         error = kb.write({"changes": [{"core": {"current_task": "TASK-0001"}}]}, host=False)["error"]
         self.assertEqual(error["code"], "revision_required")
         self.assertIn('beside changes, not inside a change: {"changes": [...], "expect_revision": N}', error["hint"])
         self.assertIn("read it first", error["hint"])
-        self.assertNotIn(str(revision), json.dumps(error))
+        self.assertNotRegex(json.dumps(error), r"\d")
 
     def test_hints_never_repeat_a_large_value(self):
         kb = KB(self)
