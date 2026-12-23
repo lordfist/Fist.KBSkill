@@ -725,7 +725,8 @@ def _fault(step: str) -> None:
 
 def in_use(exc: OSError) -> KBError:
     return KBError("file_in_use", f"another program keeps a KB file open, or it is protected: {exc}",
-                   "Nothing was written. Close programs that use this KB folder and send the same request again.")
+                   "Nothing was written. Close programs that use this KB folder, or make it writable, and send the "
+                   "same request again.")
 
 
 _holds_lock = False
