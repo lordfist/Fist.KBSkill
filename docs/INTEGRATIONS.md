@@ -128,9 +128,9 @@ Project mode ignores inherited `FIST_KB_ROOT` and exposes:
 - `kb_status(project, verify_runtime?)`: selected binding, validation, optional packaged-runtime check and the current working-skill locator.
 - `kb_setup(project, mode, folder?, replace?, allow_separate_store?, by?)`: explicit data selection (`existing` or `create`) or the one-time `migrate` of a 0.3.x KB; no project-instruction writes.
 - `kb_read(request?, project)`: orientation with no keys; known records, routes, search, lists, changes and write checks otherwise. Large results page with a continue token instead of failing.
-- `kb_write(request, project)`: one call commits, verifies and echoes record, core and source changes; optional preview and confirm.
+- `kb_write(project, by, do, ...)`: one job with plain arguments (`do` is `log`, `update` or `new`), or `kb_write(project, request)` with a list of changes. One call commits, verifies and echoes what it stored; optional preview and confirm. An argument the tool does not have is refused.
 
-The [usage reference](USAGE.md) defines both request objects; the MCP schema alone describes them only as JSON objects.
+The [usage reference](USAGE.md) defines both request objects and the short form of `kb_write`; the MCP schema alone describes `request` only as a JSON object.
 
 The agent performs the optional project-entry edit with the host's normal file tools, only after consent. Cancellation of a folder picker is a no-op. Changing a selection needs explicit replacement (`replace=true`, CLI `--replace`); neither KB is deleted. The same option replaces a selection that is damaged or belongs to another folder, and keeps the old file under `.fist-kb/backup/`. Keep `.fist-kb.json` out of shared commits because it contains local paths.
 

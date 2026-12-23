@@ -126,7 +126,31 @@ Preserve facts, owner decisions, source claims, inferences, assumptions, recomme
 
 ## Write
 
-`kb_write` takes one JSON object. From the CLI pass JSON text, `@file` or `-` for stdin. In MCP pass the object as `request`.
+`kb_write` takes one JSON object, in one of two forms. From the CLI pass JSON text, `@file` or `-` for stdin. In MCP the short form's arguments are the tool's own arguments; everything else goes into `request`.
+
+### The short form: one job per call
+
+`do` names the job, and every argument is a plain value: no list, no object. It covers most writes. Each call is one commit, so an update and its note are stored together or not at all.
+
+| Job | Call |
+| --- | --- |
+| Add a note | `{"do": "log", "id": "TASK-0001", "log": "..."}` |
+| Move a task on, with a note | `{"do": "update", "id": "TASK-0001", "expect_revision": 41, "step": "...", "next": "...", "log": "..."}` |
+| Finish the current task | `{"do": "update", "id": "TASK-0001", "expect_revision": 41, "status": "completed", "current_task": "none", "log": "..."}` |
+| Create a record | `{"do": "new", "kind": "observed_fact", "title": "...", "statement": "...", "topics": "imports, tests", "origin_type": "owner_message", "origin_by": "Example owner"}` |
+| Create the new current task | `{"do": "new", "kind": "task", "title": "...", "statement": "...", "next": "...", "current_task": "new", "expect_revision": 41}` |
+
+- **`log`** takes `id` and `log`.
+- **`update`** takes `id`, at least one of `step`, `next`, `stop`, `status` and `current_task`, and `log`. `current_task` is `none` or the ID of a task; only the task that is the current one can hand over to `none` or to another task. A task's own ID makes it the current one.
+- **`new`** takes `kind`, `title`, `statement`, the text and ID fields of that kind, `topics`, `related`, `sources`, `status`, `origin_type`, `origin_by`, `origin_at`, `origin_channel`, and for a task `current_task: "new"`. Several topics or IDs are one text, separated by commas or spaces. The new ID is in the answer as `ids.new`.
+- All of them also take `by`, `note`, `request_id`, `preview` and `expect_revision`. `expect_revision` is needed for everything that replaces something: every `update`, and `new` with `current_task`.
+- An argument that the job does not take, an empty text and the bare word `null` are refused with a sentence that says where it belongs. Nothing is dropped or guessed.
+
+Internally the call becomes the `changes` below, so the same rules, limits, answers and errors apply, and a resend with the same `request_id` is recognized in either form.
+
+### `changes`: everything else
+
+Several records in one write, list items, the title, statement or other fields of an existing record, supersession, history, pins, routes and sources:
 
 ```text
 {"changes": [ ... ], "by": "Your name", "note": "why", "expect_revision": 41, "preview": false, "request_id": "optional-token"}
@@ -146,9 +170,9 @@ Preserve facts, owner decisions, source claims, inferences, assumptions, recomme
 
 All operations in one call commit together as one revision, or none do. `by` names the writer; the CLI also reads `KB_ACTOR`.
 
-**Revisions.** Additive operations (`new`, `log`, `add`, `source`) need no revision. Replacing operations (`set`, `remove`, `restore`, `status`, `core`) need `expect_revision`, the revision of the read or write result the change is based on, never simply the latest. A target record (or core field) changed after that revision is refused as `stale_target`; `written_since` names the writes that changed the record, also when another record was superseded by it; unrelated writes since then do not block.
+**Revisions.** Additive operations (`new`, `log`, `add`, `source`) need no revision. Replacing operations (`set`, `remove`, `restore`, `status`, `core`) need `expect_revision`, the revision of the read or write result the change is based on, never simply the latest. A target record (or core field) changed after that revision is refused as `stale_target`; `written_since` names the writes that changed the record, also when another record was superseded by it. Unrelated writes since then do not block, and neither do log entries on the same record: they replace nothing.
 
-**Result.** `committed` returns the new `revision`, allocated `ids` (`{"d": "DEC-0002"}`) and one echo per change: short values whole, a span diff of long text, and for replaced values their history number and size. Read the echo and correct a mistake with another write before anything relies on it. `preview: true` returns the same echo with `outcome: "preview"` and a `preview_id`; `{"confirm": PREVIEW_ID, "by": ...}` commits exactly that candidate, or refuses if the KB changed. When someone other than the previewing writer confirms, the write names them in `confirmed_by`; `by` stays the writer of the preview. A `request_id` is bound to its operations, note and writer: repeating the same request returns the first outcome without writing; the same ID with different content is refused.
+**Result.** `committed` returns the new `revision`, allocated `ids` (`{"d": "DEC-0002"}`) and one echo per change: short values whole, a span diff of long text, and for replaced values their history number and size. `previous_revisions` gives, per changed record, the revision of its last change before this write: if that is newer than your last read of the record, someone else changed it in between. Read the echo and correct a mistake with another write before anything relies on it. `preview: true` returns the same echo with `outcome: "preview"` and a `preview_id`; `{"confirm": PREVIEW_ID, "by": ...}` commits exactly that candidate, or refuses if the KB changed. When someone other than the previewing writer confirms, the write names them in `confirmed_by`; `by` stays the writer of the preview. A `request_id` is bound to its operations, note and writer: repeating the same request returns the first outcome without writing; the same ID with different content is refused.
 
 ### Example 1: save a new finding
 
