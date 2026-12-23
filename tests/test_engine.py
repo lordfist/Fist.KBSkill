@@ -412,7 +412,10 @@ class CrashOutcomeTest(unittest.TestCase):
         self.assertEqual(kb.read()["error"]["code"], "recovery_required")
         self.assertEqual(kb.write({"changes": [{"log": {"id": "FACT-0001", "text": "z"}}]})["error"]["code"],
                          "recovery_required")
-        self.assertFalse(kb.cli("admin", "recover")["consistent"])
+        left = kb.cli("admin", "recover")
+        self.assertEqual((left["consistent"], left["repair"]), (False, "finish"), "the staged files are kept for the repair")
+        kb.cli("admin", "recover", "--apply")
+        self.assertTrue(kb.read({"request": "r-9"})["found"])
 
 
 class CommitSafetyTest(unittest.TestCase):
@@ -430,6 +433,13 @@ class CommitSafetyTest(unittest.TestCase):
     def files(self, kb: KB) -> dict[str, bytes]:
         return {path.relative_to(kb.kb).as_posix(): path.read_bytes() for path in sorted(kb.kb.rglob("*"))
                 if path.is_file() and path.name != ".commit.lock"}
+
+    def killed(self, kb: KB, *command: str, fault: str, request: dict | None = None) -> None:
+        """Run the CLI with a process that ends at the named step without any cleanup."""
+        done = subprocess.run([sys.executable, "-X", "utf8", "-B", "-m", "fist_kb", "--kb", str(kb.kb), *command],
+                              input=json.dumps(request) if request else None, capture_output=True, text=True, encoding="utf-8",
+                              env={**kb.env, "SEED_KB_TEST_FAULT": fault})
+        self.assertEqual((done.stdout, done.returncode), ("", 70), "a killed process reports nothing")
 
     CHANGE = {"changes": [{"set": {"id": "TASK-0001", "fields": {"step": "second č"}}}, {"core": {"purpose": "New"}}],
               "request_id": "again"}
@@ -451,22 +461,77 @@ class CommitSafetyTest(unittest.TestCase):
         for step in ("records", "journal"):
             with self.subTest(killed_after=step):
                 kb = self.filled()
-                killed = subprocess.run([sys.executable, "-X", "utf8", "-B", "-m", "fist_kb", "--kb", str(kb.kb), "write", "-"],
-                                        input=json.dumps({**self.CHANGE, "expect_revision": 2}), capture_output=True,
-                                        text=True, encoding="utf-8", env={**kb.env, "SEED_KB_TEST_FAULT": f"kill:{step}"})
-                self.assertEqual(killed.stdout, "", "a killed process reports nothing")
+                self.killed(kb, "write", "-", fault=f"kill:{step}", request={**self.CHANGE, "expect_revision": 2})
                 self.assertEqual(kb.read()["error"]["code"], "recovery_required")
                 before = self.files(kb)
                 report = kb.cli("admin", "recover")
                 self.assertEqual((report["consistent"], report["repair"]), (False, "finish"), report)
                 self.assertEqual(self.files(kb), before, "without --apply it only looks")
+                other = kb.kb / ".notes.md.tmp"
+                other.write_text("not ours", encoding="utf-8")
+                self.killed(kb, "admin", "recover", "--apply", fault="kill:recover-journal.jsonl,kill:recover-core.json")
                 applied = kb.cli("admin", "recover", "--apply")
                 self.assertEqual((applied["revision"], applied["consistent"]), (3, True), applied)
+                self.assertEqual(other.read_text(encoding="utf-8"), "not ours")
+                other.unlink()
                 self.assertTrue(kb.cli("admin", "validate")["ok"])
                 self.assertEqual(kb.read({"ids": ["TASK-0001"]})["results"][0]["step"], "second č")
                 self.assertTrue(kb.read({"request": "again"})["found"])
                 self.assertEqual([name for name in self.files(kb) if name.endswith(".tmp")], [])
                 self.assertEqual(kb.cli("admin", "recover")["repair"], None)
+
+    def test_a_kill_while_files_are_put_back_loses_neither_state(self):
+        for step in ("journal", "records"):
+            with self.subTest(killed_after_putting_back=step):
+                kb = self.filled()
+                before = self.files(kb)
+                self.killed(kb, "write", "-", fault=f"after:journal,kill:back-{step}.jsonl", request={**self.CHANGE, "expect_revision": 2})
+                self.assertIn(kb.cli("admin", "recover")["repair"], ("undo", None))
+                kb.cli("admin", "recover", "--apply")
+                self.assertEqual(self.files(kb), before)
+
+    def test_recovery_finishes_the_write_that_was_interrupted_and_no_other(self):
+        for attempt in range(4):  # the names of staging files, and so their order, are random
+            kb = self.filled()
+            first = {**self.CHANGE, "expect_revision": 2, "request_id": "first"}
+            self.killed(kb, "write", "-", fault="kill:before:replace", request=first)
+            whole = self.files(kb)
+            self.assertTrue(kb.read()["ok"], "nothing was replaced yet")
+            second = {"changes": [{"log": {"id": "TASK-0001", "text": "second"}}], "request_id": "second"}
+            self.killed(kb, "write", "-", fault="kill:records", request=second)
+            self.assertEqual(kb.cli("admin", "recover", "--apply")["repair"], "finish")
+            self.assertEqual([kb.read({"request": name})["found"] for name in ("first", "second")], [False, True])
+        # The complete leftovers of an unpublished write do not explain a file that something else changed.
+        for name, data in whole.items():
+            (kb.kb / name).write_bytes(data)
+        (kb.kb / "records.jsonl").write_bytes(whole["records.jsonl"].replace(b"Synthetic", b"By hand.."))
+        self.assertIsNone(kb.cli("admin", "recover")["repair"])
+        self.assertEqual(kb.cli("admin", "recover", "--apply")["error"]["code"], "not_repairable")
+        self.assertIn(b"By hand..", (kb.kb / "records.jsonl").read_bytes())
+
+    def test_recovery_refuses_a_doubtful_or_invalid_new_state(self):
+        kb = self.filled()
+        self.killed(kb, "write", "-", fault="kill:records", request={**self.CHANGE, "expect_revision": 2})
+        staged, = kb.kb.glob(".core.json.*.tmp")
+        core = json.loads(staged.read_bytes())
+        self.assertEqual(kb.cli("admin", "recover")["repair"], "finish")
+        other = staged.with_name(".core.json.aaaaaaaa.tmp")
+        other.write_text(json.dumps({**core, "purpose": "Another write"}), encoding="utf-8")
+        self.assertIsNone(kb.cli("admin", "recover")["repair"], "two different writes fit")
+        other.unlink()
+        staged.write_text(json.dumps({**core, "current_task": "TASK-0099"}), encoding="utf-8")
+        self.assertIsNone(kb.cli("admin", "recover")["repair"], "the new state would not validate")
+        self.assertEqual(kb.cli("admin", "recover", "--apply")["error"]["code"], "not_repairable")
+
+    def test_another_writer_without_the_lock_is_noticed_at_the_last_moment(self):
+        kb = self.filled()
+        result = kb.engine_script(
+            "import json\nfrom fist_kb._engine import kb_store as s, kb_write as w\nold = s.CORE_PATH.read_bytes()\n"
+            "s.check_free = lambda path: s.CORE_PATH.write_bytes(old + b' ')\n"
+            "r = w.write({'by': 'x', 'changes': [{'log': {'id': 'TASK-0001', 'text': 'x'}}]})\ns.CORE_PATH.write_bytes(old)\n"
+            "print(json.dumps(r))\n")
+        self.assertEqual((result["outcome"], result["error"]["code"]), ("not_written", "concurrent_write"), result)
+        self.assertNotIn("detail", result, "noticed before anything was replaced")
 
     def test_line_separators_inside_a_text_do_not_cut_a_record(self):
         kb = self.filled(evidence=True)
@@ -495,7 +560,7 @@ class CommitSafetyTest(unittest.TestCase):
         kb = self.filled()
         before = self.files(kb)
         records = kb.kb / "records.jsonl"
-        (kb.kb / ".records.jsonl.left.tmp").write_bytes(before["records.jsonl"])
+        (kb.kb / ".records.jsonl.left0001.tmp").write_bytes(before["records.jsonl"])
         records.write_bytes(before["records.jsonl"].replace(b"Synthetic", b"Tampered!"))
         self.assertEqual(kb.cli("admin", "recover")["repair"], "undo")
         self.assertIn("undone", kb.cli("admin", "recover", "--apply")["next"])
@@ -508,7 +573,7 @@ class CommitSafetyTest(unittest.TestCase):
 
     def test_a_failed_preparation_keeps_the_earlier_evidence(self):
         kb = self.filled(evidence=True)
-        fault = {**kb.env, "SEED_KB_TEST_FAULT": "after:prepared/SRC-0001.jsonl"}
+        fault = {**kb.env, "SEED_KB_TEST_FAULT": "after:prepared/SRC-0001.jsonl,after:prepared/SRC-0001.v2.jsonl"}
         found = lambda: [part["evidence"] for part in kb.read({"query": "heron count"})["results"] if "evidence" in part]
         before = self.files(kb)
         failed = kb.cli("prepare", "prepare", "SRC-0001", "--actor", "test", env=fault)
@@ -522,8 +587,12 @@ class CommitSafetyTest(unittest.TestCase):
         failed = kb.cli("prepare", "prepare", "SRC-0001", "--actor", "test", "--upgrade", env=fault)
         self.assertEqual(failed["outcome"], "not_written", failed)
         self.assertEqual(self.files(kb), before)
-        self.assertEqual(found(), ["SRC-0001"])
+        self.killed(kb, "prepare", "prepare", "SRC-0001", "--actor", "test", "--upgrade", fault="kill:prepared/SRC-0001.v2.jsonl")
+        self.assertEqual(found(), ["SRC-0001"], "the earlier evidence is not touched before core.json names the new one")
         self.assertTrue(kb.cli("admin", "validate", "--deep")["ok"])
+        self.assertEqual(kb.cli("prepare", "prepare", "SRC-0001", "--actor", "test", "--upgrade")["outcome"], "committed")
+        self.assertEqual(found(), ["SRC-0001"])
+        self.assertEqual([path.name for path in (kb.kb / "prepared").glob("*.jsonl")], ["SRC-0001.v2.jsonl"])
 
     def test_parallel_writes_queue_up(self):
         kb = self.filled()
@@ -544,6 +613,22 @@ class CommitSafetyTest(unittest.TestCase):
         self.assertEqual(sorted(result["revision"] for result in results), list(range(3, 9)))
         logs = kb.read({"ids": ["TASK-0001"], "log": "all"})["results"]
         self.assertEqual(sorted(part["text"] for part in logs if "log" in part), [f"note {n}" for n in range(6)])
+
+    def test_a_lock_file_that_cannot_be_written_still_locks(self):
+        kb = self.filled()
+        script = ("import json, sys\nfrom fist_kb._engine import kb_write as w\nprint(json.dumps([w.write({'by': 'x', 'changes': "
+                  "[{'log': {'id': 'TASK-0001', 'text': f'{sys.argv[1]}-{n}'}}]})['outcome'] for n in range(5)]))\n")
+        lock = kb.kb / ".commit.lock"
+        lock.chmod(0o444)
+        try:
+            running = [subprocess.Popen([sys.executable, "-X", "utf8", "-B", "-c", script, str(number)], stdout=subprocess.PIPE,
+                                        env={**kb.env, "FIST_KB_ROOT": str(kb.kb)}, text=True) for number in range(5)]
+            outcomes = [json.loads(process.communicate()[0]) for process in running]
+        finally:
+            lock.chmod(0o644)
+        self.assertEqual(outcomes, [["committed"] * 5] * 5)
+        logs = kb.all_parts({"ids": ["TASK-0001"], "log": "all"})
+        self.assertEqual(len({part["text"] for part in logs if "log" in part}), 25, "every committed write is stored")
 
     def test_a_read_waits_for_a_commit_under_way(self):
         kb = self.filled()
@@ -572,15 +657,21 @@ class CommitSafetyTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "only Windows refuses to replace a file that is open elsewhere")
     def test_a_file_held_open_by_another_program_never_tears_the_kb(self):
         kb = self.filled()
-        for name in ("core.json", "records.jsonl"):
+        for name in ("core.json", "records.jsonl", "journal.jsonl"):
             with self.subTest(held=name):
                 before = self.files(kb)
-                script = ("import json, sys, threading\nfrom fist_kb._engine import kb_store as s, kb_write as w\n"
+                script = (("import json, sys, threading\nfrom fist_kb._engine import kb_store as s, kb_write as w\n"
                           "s.FILE_WAIT = float(sys.argv[2])\nhandle = open(s.KB_ROOT / sys.argv[1], 'rb')\n"
                           "threading.Timer(1.0, handle.close).start()\n"
+                          if name != "journal.jsonl" else "import ctypes, json, sys, threading\n"  # shared, even for deletion
+                          "from fist_kb._engine import kb_store as s, kb_write as w\ns.FILE_WAIT = float(sys.argv[2])\n"
+                          "k = ctypes.WinDLL('kernel32'); k.CreateFileW.restype = ctypes.c_void_p\n"
+                          "handle = ctypes.c_void_p(k.CreateFileW(str(s.KB_ROOT / sys.argv[1]), 0x80000000, 7, None, 3, 0, None))\n"
+                          "threading.Timer(1.0, lambda: k.CloseHandle(handle)).start()\n") +
                           "print(json.dumps(w.write({'by': 'x', 'changes': [{'log': {'id': 'TASK-0001', 'text': 'x'}}]})))\n")
                 refused = kb.engine_script(script, name, "0.3")
                 self.assertEqual((refused["outcome"], refused["error"]["code"]), ("not_written", "file_in_use"), refused)
+                self.assertNotIn("detail", refused, "refused before anything was replaced")
                 self.assertEqual(self.files(kb), before)
                 self.assertEqual(kb.engine_script(script, name, "5")["outcome"], "committed", "a short hold only delays it")
                 self.assertTrue(kb.cli("admin", "validate")["ok"])
@@ -1373,6 +1464,29 @@ class ShortFormTest(unittest.TestCase):
             with self.subTest(request=request):
                 self.refused(kb, "request_invalid", hint, **request)
         self.refused(kb, "kind_invalid", "mean observed_fact", do="new", kind="fact", title="x", statement="y")
+        for field in ("topics", "related", "sources", "rules"):  # following the hint must not replace a stored list
+            hint = self.refused(kb, "request_invalid", "adds without", do="update", id="TASK-0001", expect_revision=2, **{field: "x"})["hint"]
+            self.assertIn(f'{{"add": {{"id": "ID", "field": "{field}"', hint)
+        self.refused(kb, "request_invalid", "^Leave kind out", do="update", id="TASK-0001", expect_revision=2, step="x", kind="task")
+
+    def test_a_refusal_says_what_works_instead(self):
+        kb = self.filled()
+        new = {"do": "new", "kind": "task", "title": "x", "statement": "y"}
+        self.refused(kb, "value_invalid", 'without brackets and quotes, for example "imports, tests"', **new, topics='["a", "b"]')
+        self.refused(kb, "value_invalid", 'for example "DEC-0001, FACT-0002"', **new, related={"id": "TASK-0001"})
+        self.refused(kb, "value_invalid", "names of lowercase letters", **new, topics="Uvoz č")
+        self.refused(kb, "value_invalid", "IDs of existing records", **new, related="TASK-0099")
+        self.refused(kb, "value_invalid", "ID of an existing record", **new, related="$new")
+        self.refused(kb, "value_invalid", "ID of an existing record", do="log", id="$new", log="x")
+        self.refused(kb, "value_invalid", "without status", **{**new, "kind": "observed_fact"}, status="superseded")
+        self.refused(kb, "status_not_allowed", "Use one of active, awaiting_owner", do="update", id="TASK-0001", expect_revision=2,
+                     status="superseded")
+        self.refused(kb, "field_too_large", "several calls with do=log", do="log", id="TASK-0001", log="x" * 4001)
+        self.refused(kb, "request_invalid", "without quotes", do="update", id="TASK-0001", step="x", expect_revision="2")
+        self.refused(kb, "request_invalid", "without quotes", do="log", id="TASK-0001", log="x", preview="false")
+        self.committed(kb, **new)
+        self.refused(kb, "value_invalid", "both id and current_task", do="update", id="TASK-0002", current_task="TASK-0001",
+                     expect_revision=3)
 
     def test_blank_and_null_are_never_stored(self):
         kb = self.filled()
@@ -1384,6 +1498,13 @@ class ShortFormTest(unittest.TestCase):
                 self.refused(kb, "value_invalid", "The word none", do="update", id="TASK-0001", expect_revision=2, current_task=value)
                 self.refused(kb, "value_invalid", "Leave topics out", do="new", kind="task", title="x", statement="y", topics=value)
         self.refused(kb, "value_invalid", "one plain text", do="log", id="TASK-0001", log={"text": "x"})
+        for value in ("", " ", "null"):
+            self.refused(kb, "value_invalid", "log is one plain text", do="log", id="TASK-0001", log=value)
+            self.refused(kb, "value_invalid", "title is one plain text", do="new", kind="task", title=value, statement="y")
+            self.refused(kb, "value_invalid", "the word new", do="new", kind="task", title="x", statement="y", current_task=value)
+            for key, hint in (("by", "agent name"), ("note", "Leave note out"), ("request_id", "Leave request_id out")):
+                self.refused(kb, "value_invalid", hint, **{"do": "log", "id": "TASK-0001", "log": "x", key: value})
+        self.refused(kb, "value_invalid", "Leave topics out", do="new", kind="task", title="x", statement="y", topics="none")
         self.refused(kb, "value_invalid", "Leave topics out", do="new", kind="task", title="x", statement="y", topics="a, null")
 
     def test_only_the_current_task_hands_over(self):
@@ -1413,6 +1534,19 @@ class ShortFormTest(unittest.TestCase):
         self.assertEqual([entry["rev"] for entry in error["written_since"]], [4])
         self.refused(kb, "stale_target", "Read again", do="new", kind="task", title="x", statement="y", current_task="new",
                      expect_revision=1)
+
+    def test_a_supersession_counts_as_a_change_of_the_newer_record_even_with_a_log(self):
+        kb = KB(self)
+        for title in ("Old", "New"):
+            self.committed(kb, do="new", kind="owner_decision", title=title, statement="Synthetic")
+        self.committed(kb, by="B", expect_revision=3, changes=[
+            {"status": {"id": "DEC-0001", "status": "superseded", "by": "DEC-0002"}},
+            {"log": {"id": "DEC-0002", "text": "Replaces DEC-0001"}}])
+        self.committed(kb, by="B", do="log", id="DEC-0002", log="Another note")
+        error = self.refused(kb, "stale_target", "Read the record again", do="update", id="DEC-0002", status="historical", expect_revision=3)
+        self.assertEqual([entry["rev"] for entry in error["written_since"]], [4])
+        self.committed(kb, by="B", expect_revision=5, do="update", id="DEC-0001", status="historical")  # undoes the link
+        self.refused(kb, "stale_target", "Read the record again", do="update", id="DEC-0002", status="historical", expect_revision=5)
 
     def test_a_resend_preview_and_changes_mean_the_same(self):
         kb = self.filled()

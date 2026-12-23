@@ -82,6 +82,9 @@ def write(request: Any) -> dict[str, Any]:
             return _write(request, progress)
     except KBError as exc:
         return failure(progress, exc.payload())
+    except UnicodeEncodeError:
+        return failure(progress, {"code": "value_invalid", "message": "a text holds half of a character (a lone surrogate)",
+                                  "hint": "Send the text again as valid Unicode."})
     except Exception as exc:  # An unexpected failure still gets an honest outcome.
         return failure(progress, {"code": "internal_error", "message": f"{type(exc).__name__}: {exc}"})
 
@@ -134,6 +137,10 @@ def short_form(request: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
                      "log adds a note to a record, update changes a task or a status, new creates a record.")
     if mixed := [key for key in ("changes", "confirm") if key in request]:
         raise refuse(f"do and {mixed[0]} cannot be in one request", "Send one job with do, or everything in changes.")
+    for key, advice in (("by", "Give your agent name as by."), ("note", "Leave note out when it does not apply."),
+                        ("request_id", "Leave request_id out, or give this request a name of its own.")):
+        if isinstance(request.get(key), str) and request[key].strip().casefold() in {"", "null"}:
+            raise refuse(f"{key} is {shown(request[key]) if request[key].strip() else 'empty'}", advice, "value_invalid")
     given = {key: value for key, value in request.items() if key not in SHORT_REQUEST}
     kind = given.get("kind")
     if word == "new":
@@ -154,12 +161,21 @@ def short_form(request: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
         plain_list = key != "current_task" and FIELD_TYPES.get(key) in LIST_TYPES
         items = re.split(r"[,\s]+", value.strip()) if plain_list and isinstance(value, str) else value
         items = [item for item in items if item] if plain_list and isinstance(items, list) else [value]
-        if not items or any(not isinstance(item, str) or not item.strip() or item.strip().casefold() == "null" for item in items):
+        example = "" if not plain_list else ", for example \"" + {
+            "topics": "imports, tests", "ids": "DEC-0001, FACT-0002", "source_ids": "SRC-0001"}[FIELD_TYPES[key]] + "\""
+        placeholders = {"null", "none"} if plain_list else {"null"}
+        if not items or any(not isinstance(item, str) or not item.strip() or item.strip().casefold() in placeholders for item in items):
             text = isinstance(value, str) or value is None
             raise refuse(f"{key} is {'empty' if text and not str(value or '').strip() else shown(value)}",
+                         "With kind=task, current_task is the word new; otherwise leave it out." if key == "current_task" and word == "new" else
                          "The word none clears the current task; leave current_task out to keep it." if key == "current_task" else
-                         f"Leave {key} out when it does not apply." if text or value == [] else
-                         f"{key} is one plain text" + (", for example \"imports, tests\"." if plain_list else "."), "value_invalid")
+                         f"{key} is one plain text{example}." if key in needed or not (text or value == []) else
+                         f"Leave {key} out when it does not apply.", "value_invalid")
+        if plain_list and any(item[0] in "[{\"'" for item in items):
+            raise refuse(f"{key} is {shown(value)}", f"{key} is one plain text without brackets and quotes{example}.", "value_invalid")
+        if (plain_list or key in {"id", "current_task"}) and any(item.startswith("$") for item in items):
+            raise refuse(f"{key} is {shown(value)}", "A name with $ works only inside changes. Give the ID of an existing record.",
+                         "value_invalid")
         values[key] = items if plain_list else value
     if missing := [key for key in needed if key not in values]:
         raise refuse(f"do={word} needs {' and '.join(missing)}", f"do={word} takes: {', '.join(allowed)}.")
@@ -178,6 +194,9 @@ def short_form(request: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
                          "origin_type is missing", did_you_mean("origin", origin.get("type"), types) +
                          f"origin_type is one of {', '.join(types)}. Leave all origin_ arguments out if you do not know it.",
                          "value_invalid")
+        if values.get("status") == "superseded" and "superseded" in KINDS[kind]["statuses"]:
+            raise refuse("superseded needs the newer record", "Create the record without status. When a newer one exists, "
+                         "supersede it with changes and the status operation.", "value_invalid")
         record = {"ref": "new", **values, **({"origin": origin} if origin else {})}
         return {**result, "changes": [{"new": record}, *([{"core": {"current_task": "$new"}}] if task else [])]}, None
     rid, fields = values["id"], {key: values[key] for key in ("step", "next", "stop") if key in values}
@@ -185,7 +204,8 @@ def short_form(request: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
         raise refuse(f"do=update needs at least one of {', '.join(SHORT_UPDATE)}", "For a note alone use do=log.")
     if task == "new":
         raise refuse("current_task is 'new'", "The word new belongs to do=new. Here it is a task's ID, or none.", "value_invalid")
-    if values.get("status") == "superseded":
+    if values.get("status") == "superseded" and "superseded" in KINDS.get(  # else the refusal lists the kind's own ones
+            store.PREFIX_KIND.get(rid.split("-")[0], "inference"))["statuses"]:
         raise refuse("superseded needs the newer record", "Use changes: " + json.dumps({"changes": [{"status": {
             "id": rid, "status": "superseded", "by": "NEWER_ID"}}]}) + ", with expect_revision.", "value_invalid")
     if task is not None and task != rid:
@@ -210,14 +230,16 @@ def surplus_hint(word: str, key: str, allowed: list[str]) -> str:
             return ("origin is given as origin_type, origin_by, origin_at and origin_channel." if key == "origin" else
                     f"{key} is no plain text: use changes with the new operation.")
         return takes
-    if key in {"kind", "title", "statement"}:
+    if key == "kind":
+        return "Leave kind out: a record keeps its kind. To create a record use do=new, without id."
+    if key in {"title", "statement"}:
         return "To create a record use do=new, without id. To rewrite the text of a record use changes: " \
             "{\"changes\": [{\"set\": {\"id\": \"ID\", \"fields\": {\"statement\": \"...\"}}}], \"expect_revision\": N}."
     if word == "log" and key in SHORT_UPDATE:
         return f"log only adds a note. To change {key} use do=update; it takes the note too, as log."
     if key == "text":
         return "The note is given as log."
-    if key in {"topics", "related"}:
+    if FIELD_TYPES.get(key) in LIST_TYPES:
         return "A list is changed with changes, which adds without replacing: " \
             f"{{\"changes\": [{{\"add\": {{\"id\": \"ID\", \"field\": \"{key}\", \"items\": [\"...\"]}}}}]}}."
     if key.startswith("origin"):
@@ -238,6 +260,13 @@ def in_short_words(exc: KBError, word: str) -> KBError:
             "current task). If you have not read it, read it first. Never simply take the newest one."
     elif exc.code == "unknown_id":
         hint = "Use the ID of an existing record. To create one use do=new."
+    elif exc.code == "field_too_large" and "log text" in message:
+        hint = "Shorten it, split it into several calls with do=log, or put the detail in a new linked record."
+    elif exc.code == "value_invalid" and FIELD_TYPES.get(details.get("field")) in LIST_TYPES:
+        kind = FIELD_TYPES[details["field"]]
+        hint = f"{details['field']} takes " + (LIST_TAKES["topics"] if kind == "topics" else
+                                               f"the {'source ' if kind == 'source_ids' else ''}IDs of existing "
+                                               f"{'sources' if kind == 'source_ids' else 'records'}") + ", separated by commas."
     elif exc.code == "field_not_allowed":
         hint = "Only a task has step, next and stop. For any other record use status, or add a note with do=log."
     return KBError(exc.code, message, hint, **details)
@@ -264,18 +293,22 @@ def write_changes(request: dict[str, Any], progress: dict[str, Any], current: st
         return confirm_preview(state, request, actor, progress)
     request_id = request.get("request_id")
     if request_id is not None:
-        if not isinstance(request_id, str) or not 1 <= len(request_id) <= 120:
-            raise KBError("request_invalid", "request_id must be a string of 1 to 120 characters")
+        if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 120:
+            raise KBError("request_invalid", "request_id must be a nonempty text of at most 120 characters",
+                          "Give this request a short name of its own, or leave request_id out.")
         repeated = repeat_of(state, request_id, request_digest(request.get("changes"), request.get("note"), actor))
         if repeated:
             return repeated
     expected = request.get("expect_revision")
     if expected is not None and (type(expected) is not int or not 1 <= expected <= state.revision):
         raise KBError("request_invalid", f"expect_revision {shown(expected)} is not a revision that this KB has had",
-                      "Give the number that revision had in the answer where you last read what you are replacing.")
+                      "It is a number without quotes. " * isinstance(expected, str) + "Give the number that revision had in the answer where you last read what you are replacing.")
     note = request.get("note")
     if note is not None and (not isinstance(note, str) or not note.strip() or utf8_len(note) > NOTE_LIMIT):
-        raise KBError("request_invalid", f"note must be nonempty text of at most {NOTE_LIMIT} B")
+        raise KBError("request_invalid", f"note must be nonempty text of at most {NOTE_LIMIT} B",
+                      "note says in a few words why. Put details in a log entry.")
+    if request.get("preview") not in (None, True, False):
+        raise KBError("request_invalid", f"preview is {shown(request['preview'])}", "preview is true or false, without quotes.")
     changes = request.get("changes")
     if "changes" not in request:
         raise KBError("request_invalid", "the request has neither do nor changes", "For one job with plain arguments: "
@@ -296,7 +329,8 @@ def write_changes(request: dict[str, Any], progress: dict[str, Any], current: st
                       "it, read it first ({\"ids\": [...]} for a record, {} for core). Never simply take the newest one.")
     if current is not None and state.core.get("current_task") != current:
         raise KBError("value_invalid", f"{shown(current)} is not the current task, so it cannot hand over to another one",
-                      "Leave current_task out to change only this task. The orientation (kb_read {}) names the current one.")
+                      "Leave current_task out to change only this task. To make a task the current one send do=update with that "
+                      "task's ID as both id and current_task. The orientation (kb_read {}) names the current one.")
     at = store.utc_now()
     builder = Builder(state, actor, at, expected)
     builder.apply_all(changes)
@@ -595,7 +629,12 @@ class Builder:
         added log entries to the record replaced nothing, so it does not count. The write that last changed the record
         is named by its revision too: superseding another record by this one updates it without an operation of its own."""
         if row["id"] not in self.created and self.expected is not None and row.get("updated_rev", 0) > self.expected:
-            later = [(entry, {op.get("op") for op in entry.get("ops", []) if op.get("id") == row["id"]})
+            # A status operation names the older record only, but it changes the newer one too.
+            older = {item["id"] for item in self.base.records if item.get("superseded_by") == row["id"]} | {
+                item["id"] for item in self.base.journal if item.get("type") == "history"
+                and item.get("field") == "superseded_by" and item.get("value") == row["id"]}
+            later = [(entry, {op.get("op") for op in entry.get("ops", []) if op.get("id") == row["id"]
+                              or (op.get("op") == "status" and op.get("id") in older)})
                      for entry in self.base.writes if entry["rev"] > self.expected]
             later = [(entry, ops) for entry, ops in later if ops or entry["rev"] == row["updated_rev"]]
             if later and all(ops == {"log"} for _, ops in later):

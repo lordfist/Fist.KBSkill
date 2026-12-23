@@ -38,8 +38,11 @@ def _acquire(lock: Path) -> int:
         try:
             return os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except (FileExistsError, PermissionError) as error:  # Windows denies access while the old lock is being deleted
+            denied = isinstance(error, PermissionError)
+            if denied and time.monotonic() >= deadline - LOCK_WAIT + 1.0 and not lock.exists():
+                raise  # The folder takes no new file.
             if time.monotonic() >= deadline:
-                if isinstance(error, PermissionError):
+                if denied:
                     raise
                 raise WriteLocked(f"Another write has held {lock} for more than {LOCK_WAIT:.0f} seconds. No write was "
                                   "started, so the same request can be sent again. If a stopped write left the lock, its "
@@ -88,8 +91,8 @@ def _mutating(module: str, rest: list[str]) -> bool:
         return False
     if rest[0] == "write":
         return True
-    return (rest[0] == "admin" and len(rest) > 1 and rest[1] in {"init", "migrate-v07"}
-            and "--dry-run" not in rest)
+    return (rest[0] == "admin" and len(rest) > 1 and (
+        (rest[1] in {"init", "migrate-v07"} and "--dry-run" not in rest) or (rest[1] == "recover" and "--apply" in rest)))
 
 
 def main(argv: list[str] | None = None) -> int:

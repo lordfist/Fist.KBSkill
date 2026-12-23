@@ -164,14 +164,31 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 "expect_revision": 2, "step": "[1, 2]", "status": "completed", "current_task": "none", "log": "Done"})
             self.assertFalse(updated.isError, updated)
             before = self.canonical()
-            for arguments, message in (({"do": "log", "id": "TASK-0001", "log": "x", "text": "y"}, "text"),
+            for arguments, message in (({"do": "log", "id": "TASK-0001", "log": "x", "text": "y"}, "The note is given as log"),
+                                       ({"changes": [{"log": {"id": "TASK-0001", "text": "x"}}]}, 'inside request, with everything'),
+                                       ({"confirm": "P3-0123456789ABCDEF"}, 'request={\\"confirm\\": PREVIEW_ID'),
+                                       ({"do": "new", "kind": "task", "title": "x", "statement": "y", "options": "a"}, "use changes with"),
+                                       ({"do": "update", "id": "TASK-0001", "topics": "x"}, 'request={\\"changes\\": [{\\"add'),
+                                       ({"do": "log", "id": "TASK-0001", "log": "null"}, "log is one plain text"),
                                        ({"do": "log", "id": "TASK-0001", "log": "x", "request": {"changes": []}}, "stands alone"),
-                                       ({"do": "log", "id": "TASK-0001", "log": ""}, "Leave log out"),
+                                       ({"do": "log", "id": "TASK-0001", "log": ""}, "log is empty"),
                                        ({}, "do is log, update or new")):
                 refused = await session.call_tool("kb_write", {"by": "MCP example", **arguments})
                 self.assertTrue(refused.isError)
                 self.assertIn(message, refused.content[0].text)
+            for tool, arguments, message in (("kb_read", {"ids": ["TASK-0001"]}, 'request={\\"ids\\"'),
+                                             ("kb_status", {"folder": "x"}, "It takes: project, verify_runtime")):
+                refused = await session.call_tool(tool, arguments)
+                self.assertTrue(refused.isError)
+                self.assertIn(message, refused.content[0].text)
+            preview = await session.call_tool("kb_write", {"by": "MCP example", "do": "log", "id": "TASK-0001", "log": "x", "preview": True})
+            self.assertIn('request={"confirm": "P3-', preview.structuredContent["next"])
             self.assertEqual(before, self.canonical())
+            listed = await session.call_tool("kb_write", {"by": "MCP example", "do": "new", "kind": "observed_fact", "title": "Fact",
+                "statement": "Synthetic", "topics": ["imports", "tests"], "related": "TASK-0001"})
+            self.assertFalse(listed.isError, listed)
+            fact = (await session.call_tool("kb_read", {"request": {"ids": ["FACT-0001"]}})).structuredContent["results"][0]
+            self.assertEqual((fact["topics"], fact["related"]), (["imports", "tests"], ["TASK-0001"]))
             row = (await session.call_tool("kb_read", {"request": {"ids": ["TASK-0001"]}})).structuredContent["results"][0]
         self.assertEqual([row[key] for key in ("statement", "step", "status")], ['{"looks": "like JSON"}', "[1, 2]", "completed"])
 

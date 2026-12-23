@@ -41,7 +41,7 @@ The selection names its own project folder, so a copied file or a moved project 
 | `journal.jsonl` | Log entries, archived values (history) and one entry per committed write. |
 | `sources.json` | Source catalog. |
 | `.pending/` | Unconfirmed previews; cleared by any commit. |
-| `prepared/` | Prepared source evidence, one JSONL file per prepared source. |
+| `prepared/` | Prepared source evidence, one JSONL file per prepared source. A file prepared again gets a version in its name, such as `SRC-0001.v2.jsonl`. |
 | `.commit.lock` | Empty; lets one write run at a time. It can stay: the operating system ends the lock with the process that holds it. |
 
 There are no request or transaction files. Do not edit state files by hand: the hashes in core detect it, and every call then reports `recovery_required`.
@@ -126,7 +126,7 @@ Preserve facts, owner decisions, source claims, inferences, assumptions, recomme
 
 ## Write
 
-`kb_write` takes one JSON object, in one of two forms. From the CLI pass JSON text, `@file` or `-` for stdin. In MCP the short form's arguments are the tool's own arguments; everything else goes into `request`.
+`kb_write` takes one JSON object, in one of two forms. From the CLI pass JSON text, `@file` or `-` for stdin. In MCP the short form's arguments are the tool's own arguments; everything else goes into `request`, for example `request={"changes": [...], "by": "Your name"}`.
 
 ### The short form: one job per call
 
@@ -142,9 +142,9 @@ Preserve facts, owner decisions, source claims, inferences, assumptions, recomme
 
 - **`log`** takes `id` and `log`.
 - **`update`** takes `id`, at least one of `step`, `next`, `stop`, `status` and `current_task`, and `log`. `current_task` is `none` or the ID of a task; only the task that is the current one can hand over to `none` or to another task. A task's own ID makes it the current one.
-- **`new`** takes `kind`, `title`, `statement`, the text and ID fields of that kind, `topics`, `related`, `sources`, `status`, `origin_type`, `origin_by`, `origin_at`, `origin_channel`, and for a task `current_task: "new"`. Several topics or IDs are one text, separated by commas or spaces. The new ID is in the answer as `ids.new`.
+- **`new`** takes `kind`, `title`, `statement`, the text and ID fields of that kind (not `options` and `resolution`), `topics`, `related`, `sources`, `status`, `origin_type`, `origin_by`, `origin_at`, `origin_channel`, and for a task `current_task: "new"`. Several topics or IDs are one text, separated by commas or spaces. The new ID is in the answer as `ids.new`.
 - All of them also take `by`, `note`, `request_id`, `preview` and `expect_revision`. `expect_revision` is needed for everything that replaces something: every `update`, and `new` with `current_task`.
-- An argument that the job does not take, an empty text and the bare word `null` are refused with a sentence that says where it belongs. Nothing is dropped or guessed.
+- An argument that the job does not take, an empty text, the bare word `null` and names such as `$new` are refused with a sentence that says what to send instead. Nothing is dropped or guessed.
 
 Internally the call becomes the `changes` below, so the same rules, limits, answers and errors apply, and a resend with the same `request_id` is recognized in either form.
 
@@ -170,9 +170,9 @@ Several records in one write, list items, the title, statement or other fields o
 
 All operations in one call commit together as one revision, or none do. `by` names the writer; the CLI also reads `KB_ACTOR`.
 
-**Revisions.** Additive operations (`new`, `log`, `add`, `source`) need no revision. Replacing operations (`set`, `remove`, `restore`, `status`, `core`) need `expect_revision`, the revision of the read or write result the change is based on, never simply the latest. A target record (or core field) changed after that revision is refused as `stale_target`; `written_since` names the writes that changed the record, also when another record was superseded by it. Unrelated writes since then do not block, and neither do log entries on the same record: they replace nothing.
+**Revisions.** Additive operations (`new`, `log`, `add`, `source`) need no revision. Replacing operations (`set`, `remove`, `restore`, `status`, `core`) need `expect_revision`, the revision of the answer in which you last read what you replace, never simply the latest. After a log entry of your own keep the revision of that read: the answer to the log does not show what others changed meanwhile. A target record (or core field) changed after that revision is refused as `stale_target`; `written_since` names the writes that changed the record, also when another record was superseded by it. Unrelated writes since then do not block, and neither do log entries on the same record: they replace nothing.
 
-**Result.** `committed` returns the new `revision`, allocated `ids` (`{"d": "DEC-0002"}`) and one echo per change: short values whole, a span diff of long text, and for replaced values their history number and size. `previous_revisions` gives, per changed record, the revision of its last change before this write: if that is newer than your last read of the record, someone else changed it in between. Read the echo and correct a mistake with another write before anything relies on it. `preview: true` returns the same echo with `outcome: "preview"` and a `preview_id`; `{"confirm": PREVIEW_ID, "by": ...}` commits exactly that candidate, or refuses if the KB changed. When someone other than the previewing writer confirms, the write names them in `confirmed_by`; `by` stays the writer of the preview. A `request_id` is bound to its operations, note and writer: repeating the same request returns the first outcome without writing; the same ID with different content is refused.
+**Result.** `committed` returns the new `revision`, allocated `ids` (`{"d": "DEC-0002"}`) and one echo per change: short values whole, a span diff of long text, and for replaced values their history number and size. `previous_revisions` gives, per changed record, the revision of its last change before this write: if that is newer than your last read of the record, it was changed or got a log entry in between, by someone else or by yourself. Read the echo and correct a mistake with another write before anything relies on it. `preview: true` returns the same echo with `outcome: "preview"` and a `preview_id`; `{"confirm": PREVIEW_ID, "by": ...}` commits exactly that candidate, or refuses if the KB changed. When someone other than the previewing writer confirms, the write names them in `confirmed_by`; `by` stays the writer of the preview. A `request_id` is bound to its operations, note and writer: repeating the same request returns the first outcome without writing; the same ID with different content is refused.
 
 ### Example 1: save a new finding
 
@@ -237,7 +237,9 @@ A missing preview ID that names an older revision is reported as stale. This des
 
 ## Outcomes and recovery
 
-Every write is one commit. It stages every changed file on the same volume, checks that the KB did not change in between, waits until no other program holds one of the files open, replaces the state files and then `core.json` last, reloads and validates. If a replacement fails before `core.json`, the old files are put back and the outcome is `not_written`. Parallel writes wait for each other for up to 10 seconds, and a read waits for a commit under way.
+Every write is one commit. It stages every changed file on the same volume, waits up to 5 seconds for files that another program holds open, checks that the KB did not change in between, replaces the state files and then `core.json` last, reloads and validates. If a replacement fails before `core.json`, the old files are put back and the outcome is `not_written`. Parallel writes wait for each other for up to 10 seconds, and a read waits for a commit under way.
+
+Versions before 0.4.5 don't know this lock. Two agents that write to the same KB should both have 0.4.5 or newer, otherwise a write of one can be lost.
 
 | Outcome | Meaning and what to do |
 | --- | --- |
@@ -248,7 +250,7 @@ Every write is one commit. It stages every changed file on the same volume, chec
 
 `detail.write_outcome` gives the stage, replaced files, whether a rollback was done and cleanup errors when a commit was interrupted. Broken pipes, timeouts or missing output establish neither success nor failure: check before you send anything again.
 
-**An interrupted commit.** If the process is killed or the computer stops in the middle of the replacement, the files no longer belong together and every call answers `recovery_required`. `fist-kb --kb KB admin recover` then says, without changing anything, whether the write can be finished (`"repair": "finish"`) or undone (`"undo"`) from the files it left. With the owner's consent, `admin recover --apply` does that, checks the result and removes the leftovers. It uses only complete, matching files and never edits a hash to make a state fit; otherwise it answers `not_repairable`, and the owner can restore the whole `KnowledgeBase` folder from a backup. On Windows, a commit that returned `committed` is safe against a crash of the program; whether it also survives a power loss right afterwards depends on the system. Keep backups of a KB that matters.
+**An interrupted commit.** If the process is killed or the computer stops in the middle of the replacement, the files no longer belong together and every call answers `recovery_required`. A caller's time limit can do that too: give a write at least 30 seconds. `fist-kb --kb KB admin recover` then says, without changing anything, whether the write can be finished (`"repair": "finish"`) or undone (`"undo"`) from the files it left. With the owner's consent, `admin recover --apply` does that, checks the result and removes the leftovers. It uses only complete files that belong to that one write and never edits a hash to make a state fit; otherwise it answers `not_repairable`, changes nothing, and the owner can restore the whole `KnowledgeBase` folder from a backup. On Windows, a commit that returned `committed` is safe against a crash of the program; whether it also survives a power loss right afterwards depends on the system. Keep backups of a KB that matters.
 
 The public CLI also keeps an exclusive `.write.lock` in the KB folder during a write, which older versions respect too. Termination may leave that file behind: delete it only when the process whose PID it holds is gone. A commit may be complete even if lock cleanup failed; that result keeps the engine's outcome and adds `cli_diagnostics`; do not replay it.
 

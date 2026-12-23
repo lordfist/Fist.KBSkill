@@ -13,6 +13,7 @@ import argparse
 import ast
 import codecs
 import collections
+import contextlib
 import csv
 import datetime as dt
 import hashlib
@@ -1514,6 +1515,7 @@ def _prepare(source_ids: list[str], actor: str, upgrade: bool, progress: dict[st
     candidates: dict[Path, bytes] = {}
     results: list[dict[str, Any]] = []
     kept: dict[str, Any] = {"already_prepared": []}
+    replaced: list[Path] = []
     for source_id in source_ids:
         source = lookup[source_id]
         if source.get("supersession") is not None:
@@ -1532,8 +1534,14 @@ def _prepare(source_ids: list[str], actor: str, upgrade: bool, progress: dict[st
                                 "accurately. Run prepare again with --upgrade to replace it.")
             continue
         version = int(existing.get("version", 0)) + 1 if isinstance(existing, dict) else 1
+        earlier = store.prepared_path(source)
+        if version == 1 and earlier:  # a catalog entry that does not name its version
+            version = 2
         _rows, payload, result = make_prepared(source, path, version)
-        destination = (PREPARED_ROOT / f"{source_id}.jsonl").resolve()
+        # A new version has a name of its own: what core.json names stays in place until core.json names the new one.
+        destination = (PREPARED_ROOT / f"{source_id}{f'.v{version}' if version > 1 else ''}.jsonl").resolve()
+        if earlier and earlier != destination:
+            replaced.append(earlier)
         if not store.within(destination, KB_ROOT):
             raise PrepareError(f"prepared destination escapes KnowledgeBase: {destination}")
         payload_sha = store.sha256_bytes(payload)
@@ -1564,6 +1572,9 @@ def _prepare(source_ids: list[str], actor: str, upgrade: bool, progress: dict[st
             "last_write": {"rev": revision, "at": at, "by": actor, "note": f"prepared {len(results)} source(s)"}}
     PREPARED_ROOT.mkdir(exist_ok=True)
     store.commit(state, core, state.records, journal, sources, progress, dict(sorted(candidates.items())))
+    for path in replaced:  # Nothing names these files any more.
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
     return {"ok": True, "outcome": "committed", "revision": revision, "prepared": results, **kept}
 
 

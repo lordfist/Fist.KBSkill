@@ -34,6 +34,8 @@ JOURNAL_PATH = KB_ROOT / "journal.jsonl"
 SOURCES_PATH = KB_ROOT / "sources.json"
 PENDING_DIR = KB_ROOT / ".pending"
 LOCK_PATH = KB_ROOT / ".commit.lock"
+# Files that stage_file() leaves when a write is killed; other programs use names like these too.
+STAGING_RE = re.compile(r"^\.((?:core|sources)\.json|(?:records|journal|SRC-\d+(?:\.v\d+)?)\.jsonl)\.[a-z0-9_]{8}\.tmp$")
 # Seconds: how long a write waits for another write, a commit for programs that hold a KB file open (Windows does not
 # replace such a file; antivirus, indexing and sync tools open files for moments), and a read for files that do not
 # belong together when no write holds the lock.
@@ -273,9 +275,12 @@ def load_state(*, check_hashes: bool = True) -> State:
         last = waited >= WRITE_WAIT + FILE_WAIT or (waited >= READ_WAIT and not write_under_way())
         try:
             return read_state(check_hashes)
-        except (KBError, PermissionError) as exc:
-            if last or getattr(exc, "code", "recovery_required") != "recovery_required":
+        except KBError as exc:
+            if last or exc.code != "recovery_required":
                 raise
+        except PermissionError as exc:
+            if waited >= FILE_WAIT:
+                raise in_use(exc) from exc
         time.sleep(0.05)
 
 
@@ -697,31 +702,42 @@ FAULT_ENV = "SEED_KB_TEST_FAULT"
 
 def _fault(step: str) -> None:
     faults = os.environ.get(FAULT_ENV, "").split(",")
-    if step.replace("after:", "kill:") in faults and step.startswith("after:"):
+    if f"kill:{step.removeprefix('after:')}" in faults:
         os._exit(70)
     if step in faults:
         raise OSError(f"injected fault {step}")
+
+
+def in_use(exc: OSError) -> KBError:
+    return KBError("file_in_use", f"another program keeps a KB file open, or it is protected: {exc}",
+                   "Nothing was written. Close programs that use this KB folder and send the same request again.")
 
 
 _holds_lock = False
 
 
 @contextlib.contextmanager
-def writing() -> Iterator[None]:
+def writing(*, look_only: bool = False) -> Iterator[None]:
     """One write at a time, whatever process it comes from. The operating system ends the lock with its holder, so a
-    killed write leaves nothing to clean up. The empty lock file stays; a folder without a v08 KB gets none."""
+    killed write leaves nothing to clean up. The empty lock file stays; only a KB that takes writes gets one. Without
+    the lock a write would be unsafe, so it goes on only where the write itself will be refused anyway."""
     global _holds_lock
     try:
         core = json.loads(patiently(CORE_PATH.read_bytes))
+    except PermissionError as exc:
+        raise in_use(exc) from exc
+    except (OSError, ValueError):
+        core = None
+    if isinstance(core, dict):
         require_v08(core)
-        if core["binding"]["root"] != str(BINDING_ROOT):
-            raise ValueError("a moved or copied KB, which takes no write")
-        handle = open(LOCK_PATH, "ab")
-    except (OSError, ValueError, AttributeError, TypeError, KeyError):
-        yield  # No usable KB, or a folder that takes no new file: the write itself says what is wrong.
+    binding = core.get("binding") if isinstance(core, dict) else None
+    usable = isinstance(binding, dict) and binding.get("root") == str(BINDING_ROOT)
+    deadline = time.monotonic() + WRITE_WAIT
+    handle = open_lock(deadline, look_only) if usable else None
+    if handle is None:
+        yield
         return
     with handle:
-        deadline = time.monotonic() + WRITE_WAIT
         while not lock_file(handle.fileno()):
             if time.monotonic() >= deadline:
                 raise KBError("write_locked", f"another write has held this KB for more than {WRITE_WAIT:.0f} seconds",
@@ -732,6 +748,22 @@ def writing() -> Iterator[None]:
             yield
         finally:
             _holds_lock = False
+
+
+def open_lock(deadline: float, look_only: bool) -> Any:
+    """The lock file, for reading where it cannot be opened for writing: that is enough to lock it. None where there is
+    none and none can be made, because then the folder takes no commit either, or none shall be made."""
+    while True:
+        for mode in ("rb",) if look_only else ("ab", "rb"):
+            try:
+                return open(LOCK_PATH, mode)
+            except OSError as exc:
+                failure = exc
+        if not LOCK_PATH.exists():
+            return None
+        if time.monotonic() >= deadline:
+            raise in_use(failure) from failure
+        time.sleep(0.05)
 
 
 def write_under_way() -> bool:
@@ -775,6 +807,23 @@ def patiently(action: Any, *arguments: Any) -> Any:
         time.sleep(0.02)
 
 
+def check_free(path: Path) -> None:
+    """Fail as a replacement would while any program has the file open, however it shares it, but change nothing."""
+    if os.name != "nt" or not path.exists():
+        return
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                   wintypes.DWORD, wintypes.HANDLE]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.CreateFileW(str(path), 0x80010000, 0, None, 3, 0x80, None)  # read and delete, shared with nobody
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    kernel.CloseHandle(handle)
+
+
 def sync_folder(folder: Path) -> None:
     """Without this a replaced file may be the old one again after a power loss. Windows has no such call."""
     if os.name == "nt":
@@ -790,16 +839,19 @@ def sync_folder(folder: Path) -> None:
 
 
 def put_back(old: dict[Path, bytes | None], progress: dict[str, Any]) -> None:
-    """Undo the replacements of a commit that did not reach core.json. If this fails too, the outcome stays uncertain
-    and the staged files are kept for recover()."""
+    """Undo the replacements of a commit that did not reach core.json. All old files are staged before the first one is
+    put back, so that a stop at any moment leaves the complete old state for recover(). If this fails, the outcome
+    stays uncertain and every staged file is kept."""
     progress["uncertain"] = True
     try:
         _fault("rollback")
-        for path, data in reversed(old.items()):
-            if data is None:
+        staged = {path: stage_file(path, data) for path, data in old.items() if data is not None}
+        for path in reversed(old):
+            if path in staged:
+                patiently(os.replace, staged[path], path)
+                _fault(f"after:back-{path.name}")
+            else:
                 patiently(path.unlink, True)
-            elif patiently(path.read_bytes) != data:
-                patiently(os.replace, stage_file(path, data), path)
     except OSError as exc:
         raise KBError("commit_interrupted", f"a commit stopped halfway and the old files could not be put back: {exc}",
                       "Do not write. 'admin recover' says whether the write can be finished or undone.") from exc
@@ -826,21 +878,22 @@ def commit(base: State, core: dict[str, Any], records: list[dict[str, Any]], jou
     try:
         for path in data:
             staged[path] = stage_file(path, data[path])
-        if sha256_file(CORE_PATH) != base.file_hashes["core"] or any(
-                sha256_file(STATE_FILES[name]) != base.file_hashes[name] for name in STATE_FILES):
-            raise KBError("concurrent_write", "the KB changed while this write was prepared",
-                          "Nothing was written. Re-read and resend.")
         _fault("before:replace")
-        current = {path: path.read_bytes() if path.exists() else None for path in data}
+        current = {path: patiently(path.read_bytes) if path.exists() else None for path in data}
         changed = [path for path in data if data[path] != current[path]]
         for path in changed:
-            if current[path] is not None:
-                patiently(os.rename, path, path)  # Fails like a replacement, but before anything is replaced.
+            patiently(check_free, path)
+        # Last, after every wait: the lock keeps out every writer of this version, but not an older one.
+        if any(sha256_bytes(patiently(path.read_bytes)) != base.file_hashes[name]
+               for name, path in {**STATE_FILES, "core": CORE_PATH}.items()):
+            raise KBError("concurrent_write", "the KB changed while this write was prepared",
+                          "Nothing was written. Re-read and resend.")
         for path in changed:
             if path == CORE_PATH:
-                sync_folder(KB_ROOT)
-            old[path] = current[path]
+                for folder in {item.parent for item in changed}:
+                    sync_folder(folder)
             patiently(os.replace, staged[path], path)
+            old[path] = current[path]  # Only what was replaced is ever put back.
             progress["replaced"].append(names[path] if path.parent != KB_ROOT else path.name)
             if path == CORE_PATH:
                 progress["committed"] = True
@@ -850,8 +903,7 @@ def commit(base: State, core: dict[str, Any], records: list[dict[str, Any]], jou
         if old and not progress["committed"]:
             put_back(old, progress)
         if isinstance(exc, PermissionError) and not progress["committed"]:
-            raise KBError("file_in_use", f"another program keeps a KB file open or the folder is protected: {exc}",
-                          "Nothing was written. Close programs that use this KB folder and send the same request again.") from exc
+            raise in_use(exc) from exc
         raise
     finally:
         for temp in staged.values() if not progress.get("uncertain") else ():
@@ -859,7 +911,12 @@ def commit(base: State, core: dict[str, Any], records: list[dict[str, Any]], jou
                 temp.unlink(missing_ok=True)
             except OSError as exc:
                 progress["cleanup_errors"].append({"path": temp.name, "error": str(exc)})
-    committed = load_state()
+    try:
+        committed = load_state()
+    except KBError as exc:
+        raise KBError("verification_failed", f"the stored state could not be read back: {exc}",
+                      "The write is committed but not verified. Do not write; report to the owner.") from exc
+    clear_leftovers(3600.0)
     result = validate_state(committed)
     if not result["ok"] or committed.revision != core["revision"]:
         raise KBError("verification_failed", "post-commit verification failed",
@@ -869,42 +926,69 @@ def commit(base: State, core: dict[str, Any], records: list[dict[str, Any]], jou
 
 
 def staging_files() -> list[Path]:
-    return [path for folder in (KB_ROOT, KB_ROOT / "prepared") for path in sorted(folder.glob(".*.tmp"))]
+    return [path for folder in (KB_ROOT, KB_ROOT / "prepared") if folder.is_dir()
+            for path in sorted(folder.iterdir()) if STAGING_RE.fullmatch(path.name)]
+
+
+def clear_leftovers(older_than: float = 0.0) -> list[str]:
+    """Remove the staging files of killed writes from a state that is whole; returns those that could not be removed.
+    With an age, those of a writer that may still run, such as an older version without the lock, are left alone."""
+    kept = []
+    for path in staging_files():
+        try:
+            if time.time() - path.stat().st_mtime >= older_than:
+                patiently(path.unlink, True) if not older_than else path.unlink(missing_ok=True)
+        except OSError:
+            kept.append(path.relative_to(KB_ROOT).as_posix())
+    return kept
 
 
 def interrupted_commit() -> tuple[str, dict[Path, Path]] | None:
     """What the files that an interrupted commit left can still become, as (choice, where the bytes of each file lie):
     "finish" when they hold the complete new state with its staged core.json, else "undo" when they still hold
-    everything the present core.json names. None when neither is complete."""
+    everything the present core.json names. None when neither is complete, or when it is not clear which write it was."""
     present = strict_loads(CORE_PATH.read_bytes().decode("utf-8"), "core.json")
     staged = staging_files()
+    on_disk = {name: sha256_file(path) if path.is_file() else None for name, path in STATE_FILES.items()}
 
-    def lying(path: Path, digest: Any) -> Path | None:
-        copies = [path, *(copy for copy in staged if copy.parent == path.parent and copy.name.startswith(f".{path.name}."))]
-        return next((copy for copy in copies if copy.is_file() and sha256_file(copy) == digest), None)
+    def places_of(core_path: Path) -> dict[Path, Path] | None:
+        """Where the complete state that this core.json names lies; None when a part is missing or it is not valid."""
+        def lying(path: Path, digest: Any) -> Path | None:
+            copies = [path, *(copy for copy in staged if copy.parent == path.parent
+                              and STAGING_RE.fullmatch(copy.name)[1] == path.name)]
+            return next((copy for copy in copies if copy.is_file() and sha256_file(copy) == digest), None)
 
-    for choice in ("finish", "undo"):
-        for core_path in [CORE_PATH] if choice == "undo" else [path for path in staged if path.name.startswith(".core.json.")]:
-            try:
-                core = strict_loads(core_path.read_bytes().decode("utf-8"), core_path.name)
-                if choice == "finish" and core["revision"] != present["revision"] + 1:
-                    continue
-                places = {path: lying(path, core["state_files"][name]) for name, path in STATE_FILES.items()}
-                if None in places.values():
-                    continue
-                read = {name: places[path].read_bytes() for name, path in STATE_FILES.items()}
-                state = State(core, parse_jsonl(read["records"], "records.jsonl"), parse_jsonl(read["journal"], "journal.jsonl"),
-                              strict_loads(read["sources"].decode("utf-8"), "sources.json"), core["state_files"])
-                if not validate_state(state)["ok"]:
-                    continue
-                for source in state.sources.get("sources", []):
-                    if path := prepared_path(source):
-                        places[path] = lying(path, str(source["preparation"].get("prepared_sha256", "")).upper()) or path
-            except (KBError, KeyError, TypeError, ValueError):
-                continue
-            return choice, {**{path: place for path, place in places.items() if place != path},
-                            **({CORE_PATH: core_path} if core_path != CORE_PATH else {})}
-    return None
+        try:
+            core = strict_loads(core_path.read_bytes().decode("utf-8"), core_path.name)
+            hashes = core["state_files"]
+            if core_path != CORE_PATH and (core["revision"] != present["revision"] + 1 or any(
+                    # A file that belongs to neither state was changed by something else than this write.
+                    digest not in (hashes[name], present["state_files"][name]) for name, digest in on_disk.items())):
+                return None
+            places = {path: lying(path, hashes[name]) for name, path in STATE_FILES.items()}
+            if None in places.values():
+                return None
+            read = {name: places[path].read_bytes() for name, path in STATE_FILES.items()}
+            state = State(core, parse_jsonl(read["records"], "records.jsonl"), parse_jsonl(read["journal"], "journal.jsonl"),
+                          strict_loads(read["sources"].decode("utf-8"), "sources.json"), hashes)
+            if not validate_state(state)["ok"]:
+                return None
+            for source in state.sources.get("sources", []):
+                path = prepared_path(source)
+                if path:
+                    places[path] = lying(path, str(source["preparation"].get("prepared_sha256", "")).upper()) or path
+        except (KBError, KeyError, TypeError, ValueError, AttributeError):
+            return None
+        return {**{path: place for path, place in places.items() if place != path},
+                **({CORE_PATH: core_path} if core_path != CORE_PATH else {})}
+
+    # A stopped repair leaves a second copy of the same core.json: that is still one write.
+    possible = {sha256_file(path): places for path in staged
+                if STAGING_RE.fullmatch(path.name)[1] == "core.json" and (places := places_of(path))}
+    if possible:
+        return ("finish", *possible.values()) if len(possible) == 1 else None
+    undo = places_of(CORE_PATH)
+    return None if undo is None else ("undo", undo)
 
 
 def recover(apply: bool = False) -> dict[str, Any]:
@@ -924,20 +1008,28 @@ def recover(apply: bool = False) -> dict[str, Any]:
                                           report["staging_files"] else "") if report["consistent"] else \
             f"An interrupted write can be {'finished' if found[0] == 'finish' else 'undone'} from the files it left. " \
             "Ask the owner, then run 'admin recover --apply'." if found else \
-            "The files left do not form a complete state. The owner can restore the whole KnowledgeBase folder from a " \
-            "backup. Do not write and do not edit the hashes in core.json."
+            "The files left do not form a complete state that a write has made. The owner can restore the whole " \
+            "KnowledgeBase folder from a backup. Do not write and do not edit the hashes in core.json."
+        if (KB_ROOT / ".write.lock").exists():
+            advice += " A .write.lock is there too: when no process with the PID in it runs any more, delete that file, " \
+                "or every write stays refused."
         return {**report, "next": "Inspection only; nothing was changed. " + advice}
     if not report["consistent"]:
         if not found:
-            raise KBError("not_repairable", "the files left do not form a complete state; nothing was changed",
-                          "The owner can restore the whole KnowledgeBase folder from a backup.")
-        for path, place in found[1].items():  # core.json is the last one
-            patiently(os.replace, stage_file(path, place.read_bytes()), path)
-        sync_folder(KB_ROOT)
+            raise KBError("not_repairable", "the files left do not form a complete state that a write has made; nothing was "
+                          "changed", "The owner can restore the whole KnowledgeBase folder from a backup.")
+        copies = {path: stage_file(path, place.read_bytes()) for path, place in found[1].items()}
+        for path in found[1]:
+            patiently(check_free, path)
+        for path, copy in copies.items():  # core.json is the last one
+            patiently(os.replace, copy, path)
+            _fault(f"after:recover-{path.name}")
+        for folder in {path.parent for path in copies}:
+            sync_folder(folder)
         require_valid(load_state())
-    for path in staging_files():
-        path.unlink(missing_ok=True)
+    left = clear_leftovers()
     return {**report, "applied": True, "revision": load_state().core["revision"], "consistent": True,
+            **({"not_removed": left} if left else {}),
             "next": {"finish": "The interrupted write is finished: its changes are stored. Do not send it again.",
                      "undo": "The interrupted write is undone: its changes are not stored and may be sent again.",
                      None: "The state was whole; leftover staging files are removed."}[report["repair"]]}

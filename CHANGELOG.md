@@ -2,7 +2,7 @@
 
 ## 0.4.5
 
-A repair release after a user's detailed review of 0.4.2 and our own reviews, with an easier way to write. The knowledge format is unchanged: no migration, and 0.4.x versions read each other's KBs.
+A repair release after a user's detailed review of 0.4.2 and our own reviews, with an easier way to write. The knowledge format is unchanged: no migration, and 0.4.x versions read each other's KBs. Update every agent that writes to the same KB: older versions do not queue behind the new ones, and a write could be lost.
 
 **The KB stays whole**
 
@@ -10,12 +10,12 @@ A repair release after a user's detailed review of 0.4.2 and our own reviews, wi
 - A text with an invisible line separator (U+2028, U+2029 or U+0085, common in text copied from web pages) made a KB unreadable. It is stored safely now, and a KB that such a text broke works again with this version.
 - `admin recover --apply` finishes or undoes a write that was killed halfway, from the files it left. It also repairs a KB that 0.4.2 to 0.4.4 left broken by an open `core.json`.
 - Parallel writes queue up for up to 10 seconds instead of being refused, and a read waits for a write under way instead of reporting damage.
-- A failed `prepare` keeps the earlier prepared evidence. `set` with `null` can no longer remove fields that only the tool sets, such as `created_by`.
+- A failed or killed `prepare` keeps the earlier prepared evidence: a new version gets a file name of its own. `set` with `null` can no longer remove fields that only the tool sets, such as `created_by`.
 
 **Easier writing**
 
 - `kb_write` has a short form for one job on one record, with plain values and no nested JSON: `do` is `log`, `update` or `new`, for example `{"do": "update", "id": "TASK-0001", "expect_revision": 41, "next": "...", "log": "..."}`. The plugin offers it as the tool's own arguments. The form with `changes` stays for everything else. See [Write](docs/USAGE.md#write).
-- A refused write says what to send instead: the right word, place or form, with a valid example. A `new` record whose `origin` has the wrong form is refused; earlier versions silently dropped it.
+- A refused write says what to send instead: the right word, place or form, with a valid example. The plugin does so too for an argument that a tool does not have. A `new` record whose `origin` has the wrong form is refused; earlier versions silently dropped it.
 - A log entry no longer makes the next change of the same record `stale_target`. `previous_revisions` in the answer shows whether someone else changed a record in between.
 - The first page of orientation has `reminders` when the current task is already finished, or when tasks had no update for 21 days.
 

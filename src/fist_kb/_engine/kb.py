@@ -75,11 +75,12 @@ def admin(args: argparse.Namespace) -> dict[str, Any]:
             with store.writing():
                 return store.recover(apply=True)
         try:
-            return store.recover()
-        except (store.KBError, AttributeError) as exc:
-            if getattr(exc, "code", "") == "v07_kb_requires_migration":
-                raise  # An intact older layout, not a state to recover.
-            if isinstance(exc, AttributeError):
+            with store.writing(look_only=True):  # Not in the middle of someone's commit.
+                return store.recover()
+        except (store.KBError, AttributeError, TypeError) as exc:
+            if getattr(exc, "code", "") in {"v07_kb_requires_migration", "write_locked", "file_in_use"}:
+                raise  # An intact older layout, or a KB in use: not a state to recover.
+            if not isinstance(exc, store.KBError):
                 exc = store.KBError("invalid_state", "core.json must be an object")
             return {"ok": True, "staging_files": [path.name for path in store.staging_files()], "core_error": exc.payload(),
                     "next": "Inspection only; nothing was changed. core.json itself is damaged: the owner can restore the "
