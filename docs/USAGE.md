@@ -254,7 +254,7 @@ Versions before 0.4.5 don't know this lock. Two agents that write to the same KB
 
 **An interrupted commit.** If the process is killed or the computer stops in the middle of the replacement, the files no longer belong together and every call answers `recovery_required`. A caller's time limit can do that too: give a write at least 30 seconds. `fist-kb --kb KB admin recover` then says, without changing anything, whether the write can be finished (`"repair": "finish"`) or undone (`"undo"`) from the files it left. With the owner's consent, `admin recover --apply` does that, checks the result and removes the leftovers. It uses only complete files that belong to that one write and never edits a hash to make a state fit; otherwise it answers `not_repairable`, changes nothing, and the owner can restore the whole `KnowledgeBase` folder from a backup. On Windows, a commit that returned `committed` is safe against a crash of the program; whether it also survives a power loss right afterwards depends on the system. Keep backups of a KB that matters.
 
-The public CLI also keeps an exclusive `.write.lock` in the KB folder during a write, which older versions respect too. Termination may leave that file behind: delete it only when the process whose PID it holds is gone. A commit may be complete even if lock cleanup failed; that result keeps the engine's outcome and adds `cli_diagnostics`; do not replay it.
+The public CLI also keeps an exclusive `.write.lock` in the KB folder during a write, which older versions respect too. Termination may leave that file behind: delete it only when the process whose PID it holds is gone; until then every write and `admin recover --apply` are refused. A commit may be complete even if lock cleanup failed; that result keeps the engine's outcome and adds `cli_diagnostics`; do not replay it.
 
 ## Errors
 
@@ -280,7 +280,7 @@ Errors come as `{"ok": false, "outcome": "not_written", "error": {"code", "messa
 | `revision_changed` | The KB changed between pages; read again |
 | `concurrent_write` | Another writer changed the KB during this write; nothing was written |
 | `write_locked` | Another write was still running after 10 seconds; nothing was started, so the same request can be sent again |
-| `file_in_use` | Another program holds a KB file open, or the folder is protected; nothing was written |
+| `file_in_use` | Another program holds a KB file open, or a file or the folder is read-only; nothing was written |
 | `commit_interrupted` | A commit stopped halfway and the old files could not be put back; do not write, run `admin recover` |
 | `not_repairable` | `admin recover --apply` found no complete state in the files that were left; nothing was changed |
 | `recovery_required`, `invalid_state`, `verification_failed` | State does not match core or does not validate; do not write; run `fist-kb --kb KB admin recover` and report |

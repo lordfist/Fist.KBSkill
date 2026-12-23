@@ -104,7 +104,10 @@ def admin(args: argparse.Namespace) -> dict[str, Any]:
                 warnings = [f"{len(missing)} registered original file(s) cannot be found, so their content can no "
                             f"longer be checked: {', '.join(missing[:10])}{', ...' if len(missing) > 10 else ''}",
                             *warnings]
-                report.update(warnings=warnings[:50], warning_count=len(warnings))
+            if unused := store.unused_evidence(state):
+                warnings = [f"{len(unused)} prepared file(s) that no source uses any more hold the text of an earlier "
+                            f"preparation; they can be deleted: {', '.join(unused[:10])}", *warnings]
+            report.update(warnings=warnings[:50], warning_count=len(warnings))
         return report
     if args.command == "export":
         return {"ok": True, "core": state.core, "records": state.records, "journal": state.journal,
@@ -119,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
         command = sub.add_parser(name)
         command.add_argument("request", nargs="?", help="JSON text, @file or - for stdin; read defaults to {}")
         command.add_argument("--pretty", action="store_true")
-    admin_parser = sub.add_parser("admin")
+    admin_parser = sub.add_parser("admin", allow_abbrev=False)  # callers look for "--apply" and "--dry-run"
     admin_parser.add_argument("command", choices=["validate", "verify-tools", "init", "migrate-v07", "recover",
                                                        "export", "viewer"])
     admin_parser.add_argument("action", nargs="?", help="viewer: install, refresh, remove or status")

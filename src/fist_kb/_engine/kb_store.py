@@ -13,11 +13,12 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
 import re
-import tempfile
+import secrets
 import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -34,6 +35,7 @@ JOURNAL_PATH = KB_ROOT / "journal.jsonl"
 SOURCES_PATH = KB_ROOT / "sources.json"
 PENDING_DIR = KB_ROOT / ".pending"
 LOCK_PATH = KB_ROOT / ".commit.lock"
+PREPARED_RE = re.compile(r"^(SRC-\d+)(?:\.v\d+)?\.jsonl$")
 # Files that stage_file() leaves when a write is killed; other programs use names like these too.
 STAGING_RE = re.compile(r"^\.((?:core|sources)\.json|(?:records|journal|SRC-\d+(?:\.v\d+)?)\.jsonl)\.[a-z0-9_]{8}\.tmp$")
 # Seconds: how long a write waits for another write, a commit for programs that hold a KB file open (Windows does not
@@ -563,6 +565,14 @@ def prepared_path(source: dict[str, Any]) -> Path | None:
     return candidate if within(candidate, KB_ROOT) else None
 
 
+def unused_evidence(state: State) -> list[str]:
+    """Prepared files that the catalog does not name, such as the one before an upgrade that a program held open."""
+    folder = KB_ROOT / "prepared"
+    used = {prepared_path(source) for source in state.sources.get("sources", [])}
+    return [path.relative_to(KB_ROOT).as_posix() for path in sorted(folder.glob("SRC-*.jsonl"))
+            if PREPARED_RE.fullmatch(path.name) and path.resolve() not in used] if folder.is_dir() else []
+
+
 def prepared_check(source: dict[str, Any]) -> dict[str, Any]:
     """Prepared bytes against the recorded hash, and their meta row against the source; never reads the original."""
     path = prepared_path(source)
@@ -665,8 +675,13 @@ def tool_status() -> dict[str, Any]:
 
 
 def stage_file(path: Path, payload: bytes) -> Path:
-    descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    temp = Path(name)
+    while True:  # Not tempfile.mkstemp: on Windows it goes on trying for ever in a folder that takes no new file.
+        temp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+        try:
+            descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            break
+        except FileExistsError:
+            continue
     try:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)
@@ -811,6 +826,8 @@ def check_free(path: Path) -> None:
     """Fail as a replacement would while any program has the file open, however it shares it, but change nothing."""
     if os.name != "nt" or not path.exists():
         return
+    if not os.access(path, os.W_OK):
+        raise PermissionError(errno.EACCES, "the file is read-only", str(path))
     import ctypes
     from ctypes import wintypes
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -892,14 +909,17 @@ def commit(base: State, core: dict[str, Any], records: list[dict[str, Any]], jou
             if path == CORE_PATH:
                 for folder in {item.parent for item in changed}:
                     sync_folder(folder)
+            old[path] = current[path]  # Before the replacement: an interrupt can come at any moment.
             patiently(os.replace, staged[path], path)
-            old[path] = current[path]  # Only what was replaced is ever put back.
             progress["replaced"].append(names[path] if path.parent != KB_ROOT else path.name)
             if path == CORE_PATH:
                 progress["committed"] = True
             _fault(f"after:{names[path]}")
         sync_folder(KB_ROOT)
     except BaseException as exc:
+        # A staged file that is gone has replaced its target, whether or not the code after the replacement still ran.
+        old = {path: data for path, data in old.items() if not staged[path].exists()}
+        progress["committed"] = progress["committed"] or CORE_PATH in old
         if old and not progress["committed"]:
             put_back(old, progress)
         if isinstance(exc, PermissionError) and not progress["committed"]:
@@ -1011,8 +1031,8 @@ def recover(apply: bool = False) -> dict[str, Any]:
             "The files left do not form a complete state that a write has made. The owner can restore the whole " \
             "KnowledgeBase folder from a backup. Do not write and do not edit the hashes in core.json."
         if (KB_ROOT / ".write.lock").exists():
-            advice += " A .write.lock is there too: when no process with the PID in it runs any more, delete that file, " \
-                "or every write stays refused."
+            advice += " A .write.lock is there too: when no process with the PID in it runs any more, delete that file. " \
+                "Until then every write is refused, and --apply too."
         return {**report, "next": "Inspection only; nothing was changed. " + advice}
     if not report["consistent"]:
         if not found:

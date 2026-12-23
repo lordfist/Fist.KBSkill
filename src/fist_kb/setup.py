@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 from typing import Any
 import uuid
 
@@ -261,10 +260,9 @@ def save_selection(base: Path, previous: Path | None, root: Path) -> dict[str, A
     if previous != root:
         if config.is_symlink():
             raise ValueError("Refusing to replace a linked selection file.")
-        descriptor, name = tempfile.mkstemp(prefix=".fist-kb-", suffix=".tmp", dir=base)
-        temporary = Path(name)
+        temporary = base / f".fist-kb-{uuid.uuid4().hex}.tmp"
         try:
-            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            with open(temporary, "x", encoding="utf-8", newline="\n") as handle:
                 json.dump(value, handle, indent=2)
                 handle.write("\n")
                 handle.flush()

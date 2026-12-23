@@ -509,6 +509,53 @@ class CommitSafetyTest(unittest.TestCase):
         self.assertEqual(kb.cli("admin", "recover", "--apply")["error"]["code"], "not_repairable")
         self.assertIn(b"By hand..", (kb.kb / "records.jsonl").read_bytes())
 
+    def test_an_interrupt_right_after_any_replacement_leaves_a_whole_kb(self):
+        """Ctrl+C: unlike a kill it runs the cleanup, and it can come before the line after the replacement."""
+        script = ("import json, os, sys\nfrom fist_kb._engine import kb_store as s, kb_write as w\n"
+                  "left, real = [int(sys.argv[1])], os.replace\ndef replace(source, target):\n    real(source, target)\n"
+                  "    left[0] -= 1\n    if left[0] == 0:\n        raise KeyboardInterrupt\nos.replace = replace\n"
+                  "try:\n    w.write({'by': 'x', 'expect_revision': 2, 'changes': [{'set': {'id': 'TASK-0001', 'fields': "
+                  "{'step': 'interrupted'}}}]})\nexcept KeyboardInterrupt:\n    print(json.dumps({'interrupted': True}))\n")
+        for number, name in enumerate(("records", "journal", "core"), 1):
+            with self.subTest(interrupted_after=name):
+                kb = self.filled()
+                before = self.files(kb)
+                self.assertTrue(kb.engine_script(script, str(number))["interrupted"])
+                if name == "core":
+                    self.assertEqual(kb.read({"ids": ["TASK-0001"]})["results"][0]["step"], "interrupted", "it was committed")
+                else:
+                    self.assertEqual(self.files(kb), before)
+                left = kb.cli("admin", "recover")
+                self.assertEqual((left["consistent"], left["staging_files"]), (True, []))
+
+    def test_a_folder_that_takes_no_new_file_is_refused_at_once(self):
+        kb = self.filled()
+        before = self.files(kb)
+        result = kb.engine_script(
+            "import json, os, time\nfrom fist_kb._engine import kb_store as s, kb_write as w\nreal = os.open\n"
+            "def refuse(path, flags, *rest, **more):\n    if str(path).endswith('.tmp'):\n        raise PermissionError(13, 'denied')\n"
+            "    return real(path, flags, *rest, **more)\nos.open = refuse\nstart = time.monotonic()\n"
+            "r = w.write({'by': 'x', 'changes': [{'log': {'id': 'TASK-0001', 'text': 'x'}}]})\n"
+            "print(json.dumps({**r, 'seconds': time.monotonic() - start}))\n")
+        self.assertEqual((result["outcome"], result["error"]["code"]), ("not_written", "file_in_use"), result)
+        self.assertLess(result["seconds"], 5)
+        self.assertEqual(self.files(kb), before)
+
+    @unittest.skipUnless(os.name == "nt", "Only Windows refuses to replace a read-only file")
+    def test_a_read_only_file_is_noticed_before_anything_is_replaced(self):
+        kb = self.filled()
+        before = self.files(kb)
+        for name in ("journal.jsonl", "core.json"):
+            with self.subTest(read_only=name):
+                (kb.kb / name).chmod(0o444)
+                try:
+                    result = kb.write({**self.CHANGE, "expect_revision": 2})
+                finally:
+                    (kb.kb / name).chmod(0o644)
+                self.assertEqual((result["outcome"], result["error"]["code"]), ("not_written", "file_in_use"), result)
+                self.assertNotIn("detail", result)
+                self.assertEqual(self.files(kb), before)
+
     def test_recovery_refuses_a_doubtful_or_invalid_new_state(self):
         kb = self.filled()
         self.killed(kb, "write", "-", fault="kill:records", request={**self.CHANGE, "expect_revision": 2})
@@ -593,6 +640,13 @@ class CommitSafetyTest(unittest.TestCase):
         self.assertEqual(kb.cli("prepare", "prepare", "SRC-0001", "--actor", "test", "--upgrade")["outcome"], "committed")
         self.assertEqual(found(), ["SRC-0001"])
         self.assertEqual([path.name for path in (kb.kb / "prepared").glob("*.jsonl")], ["SRC-0001.v2.jsonl"])
+        # What an earlier upgrade could not delete is named, and goes with the next one; other files stay.
+        for name in ("SRC-0001.jsonl", "SRC-0001.copy.jsonl", "SRC-0009.jsonl"):
+            (kb.kb / "prepared" / name).write_text("{}\n", encoding="utf-8")
+        self.assertRegex(kb.cli("admin", "validate", "--deep")["warnings"][0], r"^2 prepared file.*SRC-0001\.jsonl, prepared/SRC-0009")
+        kb.cli("prepare", "prepare", "SRC-0001", "--actor", "test", "--upgrade")
+        self.assertEqual(sorted(path.name for path in (kb.kb / "prepared").glob("*.jsonl")),
+                         ["SRC-0001.copy.jsonl", "SRC-0001.v3.jsonl", "SRC-0009.jsonl"])
 
     def test_parallel_writes_queue_up(self):
         kb = self.filled()
