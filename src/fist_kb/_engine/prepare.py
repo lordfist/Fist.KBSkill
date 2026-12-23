@@ -48,6 +48,7 @@ MAX_ARCHIVE_UNCOMPRESSED = 768 * 1024 * 1024
 MAX_COMPRESSION_RATIO = 2_000
 TARGET_CHARS = 1_200
 HARD_CHARS = 1_800
+MAX_HEADING_CHARS = 200
 # Leave room for the reader's source metadata and continuation envelope.
 MAX_PREPARED_ITEM_TOKENS = 4_000
 MAX_FRAGMENT_TOKENS = 2_500
@@ -58,9 +59,10 @@ MAX_ODS_MATERIAL_CELLS = 1_000_000
 ARCHIVE_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, ValueError)
 
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
-# A mailbox name has at most 64 characters. Unless it is one word, it must be bounded: a long dotted or %-encoded run
-# would take quadratic time.
-EMAIL_RE = re.compile(r"\b(?:\w+|[A-Z0-9._%+-]{1,64})@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
+# Bytes that a text in a single-byte encoding or UTF-8 hardly has: controls other than tab, line ends and escape.
+CONTROL_BYTES = bytes(code for code in range(32) if code not in b"\t\n\f\r\x1b")
+# A name in any alphabet, from its start (which keeps the time linear); addresses joined to each other count as one.
+EMAIL_RE = re.compile(r"(?<![\w.%+\u0300-\u036f-])(?:[\w.%+\u0300-\u036f-]++@[A-Z0-9.-]+\.[A-Z]{2,}\b)+", re.I)
 IPV4_RE = re.compile(r"(?<![\w.])(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?!\.?\w)")
 UUID_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?![0-9A-Za-z])", re.I)
 LONG_SECRET_RE = re.compile(r"(?<![0-9A-Za-z])[0-9A-Fa-f]{40,}(?![0-9A-Za-z])")
@@ -138,21 +140,23 @@ def bounded_text(value: str) -> list[str]:
     if not value:
         return []
     chunks: list[str] = []
-    remaining = value
-    while len(remaining) > HARD_CHARS:
-        split = remaining.rfind(" ", 0, TARGET_CHARS)
-        if split < TARGET_CHARS // 2:
-            split = TARGET_CHARS
-        chunks.append(remaining[:split].strip())
-        remaining = remaining[split:].strip()
-    if remaining:
-        chunks.append(remaining)
+    start = 0
+    while len(value) - start > HARD_CHARS:
+        split = value.rfind(" ", start, start + TARGET_CHARS)
+        if split < start + TARGET_CHARS // 2:
+            split = start + TARGET_CHARS
+        chunks.append(value[start:split].strip())
+        start = split
+        while value[start].isspace():  # the text ends with another character
+            start += 1
+    chunks.append(value[start:])
     return chunks
 
 
 def bounded_lines(value: str) -> list[str]:
     """Code and plain text: indentation and spacing carry meaning, so chunks keep every character (a control
-    character becomes a space) and end after a line, else after a space. Joined together they give the text back."""
+    character becomes a space) and end after a line, else after a space. Joined together they give the text back,
+    except that blank chunks are left out."""
     value = CONTROL_CHAR_RE.sub(" ", value)
     if not value.strip():
         return []
@@ -168,7 +172,18 @@ def bounded_lines(value: str) -> list[str]:
         chunks.append(value[start:end])
         start = end
     chunks.append(value[start:])
-    return chunks
+    return [chunk for chunk in chunks if chunk.strip()]
+
+
+def heading_label(text: str) -> str:
+    """A heading is repeated on every row below it, so a long one is cut there; its full text has a row of its own."""
+    return text if len(text) <= MAX_HEADING_CHARS else text[:MAX_HEADING_CHARS - 1] + "\u2026"
+
+
+def add_unread(coverage: dict[str, Any], *notes: str) -> None:
+    """Say what was not read; the words "not read" make the preparation partial."""
+    if joined := "; ".join(filter(None, (coverage.get("unread"), *notes))):
+        coverage["unread"] = joined
 
 
 def archive_preflight(path: Path) -> dict[str, Any]:
@@ -317,9 +332,48 @@ STRICT_NS = {
 # is no longer content, and the properties of a wrapper never were.
 WORD_WRAPPERS = {qname(W_NS, name) for name in ("sdt", "sdtContent", "customXml", "ins", "moveTo")}
 WORD_DROPPED = {qname(W_NS, name) for name in ("del", "moveFrom", "sdtPr", "sdtEndPr", "customXmlPr")}
-WORD_DELETED_ROW = f"{qname(W_NS, 'trPr')}/{qname(W_NS, 'del')}"
+WORD_DELETED = {  # rows and cells that carry this mark are deleted as a whole
+    qname(W_NS, "tr"): f"{qname(W_NS, 'trPr')}/{qname(W_NS, 'del')}",
+    qname(W_NS, "tc"): f"{qname(W_NS, 'tcPr')}/{qname(W_NS, 'cellDel')}",
+}
 WORD_VISUALS = {qname(W_NS, name) for name in ("drawing", "pict", "object")}
 WORD_IMPORTS = {qname(W_NS, name) for name in ("altChunk", "subDoc")}
+WORD_VALUES = {qname(W_NS, name) for name in ("sym", "ddList", "checkBox")}
+# Characters of the old symbol fonts: Greek letters, common signs, boxes, ticks and the arrows and faces of AutoCorrect.
+WORD_SYMBOLS = {
+    "symbol": {**dict(zip(range(0x41, 0x5b), "\u0391\u0392\u03a7\u0394\u0395\u03a6\u0393\u0397\u0399\u03d1\u039a\u039b\u039c\u039d\u039f\u03a0\u0398\u03a1\u03a3\u03a4\u03a5\u03c2\u03a9\u039e\u03a8\u0396")),
+               **dict(zip(range(0x61, 0x7b), "\u03b1\u03b2\u03c7\u03b4\u03b5\u03c6\u03b3\u03b7\u03b9\u03d5\u03ba\u03bb\u03bc\u03bd\u03bf\u03c0\u03b8\u03c1\u03c3\u03c4\u03c5\u03d6\u03c9\u03be\u03c8\u03b6")),
+               0xa3: "\u2264", 0xb3: "\u2265", 0xb9: "\u2260", 0xbb: "\u2248", 0xb1: "\u00b1", 0xb4: "\u00d7", 0xb8: "\u00f7",
+               0xa5: "\u221e", 0xb0: "\u00b0", 0xb7: "\u2022", 0xac: "\u2190", 0xae: "\u2192"},
+    "wingdings": {0xa8: "\u2610", 0x6f: "\u2610", 0xfe: "\u2611", 0xfd: "\u2612", 0xfc: "\u2713", 0xfb: "\u2717",
+                  0xdf: "\u2190", 0xe0: "\u2192", 0x4a: "\u263a", 0x4c: "\u2639"},
+}
+
+
+def word_value(element: ET.Element) -> str:
+    """The character of a symbol, or the chosen value of an old-style form field; empty when it is not certain."""
+    def value(item: ET.Element | None, default: str = "") -> str:
+        return default if item is None else item.attrib.get(qname(W_NS, "val"), default)
+
+    if element.tag == qname(W_NS, "checkBox"):
+        state = element.find(qname(W_NS, "checked"))
+        state = element.find(qname(W_NS, "default")) if state is None else state
+        return "\u2610" if state is None or value(state, "1") in {"0", "false", "off"} else "\u2611"
+    try:
+        if element.tag == qname(W_NS, "ddList"):
+            chosen = element.find(qname(W_NS, "result"))
+            chosen = element.find(qname(W_NS, "default")) if chosen is None else chosen
+            entries = element.findall(qname(W_NS, "listEntry"))
+            index = int(value(chosen, "0"))
+            return value(entries[index]) if index >= 0 else ""
+        code = int(element.attrib.get(qname(W_NS, "char"), ""), 16)
+    except (ValueError, IndexError):
+        return ""
+    font = element.attrib.get(qname(W_NS, "font"), "").casefold()
+    if font in WORD_SYMBOLS and (code < 0x100 or 0xf000 <= code < 0xf100):
+        return WORD_SYMBOLS[font].get(code & 0xff, "")
+    # Any other code names the character itself, unless it is private to the font.
+    return chr(code) if 0xff < code < 0xd800 or 0xf900 <= code <= 0xffff else ""
 
 
 def word_part(archive: zipfile.ZipFile, name: str) -> ET.Element:
@@ -337,6 +391,8 @@ def word_part(archive: zipfile.ZipFile, name: str) -> ET.Element:
             element.tag = transitional(element.tag)
             for key in list(element.attrib):
                 element.attrib[transitional(key)] = element.attrib.pop(key)
+        if element.tag in WORD_VALUES and (text := word_value(element)):
+            element.tag, element.text = qname(W_NS, "t"), text
         if element.tag not in WORD_DROPPED and (
                 (element.tag == qname(W_NS, "t") and element.text) or not with_text.isdisjoint(element)):
             with_text.add(element)
@@ -352,7 +408,7 @@ def word_part(archive: zipfile.ZipFile, name: str) -> ET.Element:
             elif child.tag == qname(MC_NS, "AlternateContent") and len(child):
                 pending.extend(reversed(next((version for version in child if version in with_text), child[0])))
             elif child.tag not in WORD_DROPPED and not (
-                    child.tag == qname(W_NS, "tr") and child.find(WORD_DELETED_ROW) is not None):
+                    child.tag in WORD_DELETED and child.find(WORD_DELETED[child.tag]) is not None):
                 children.append(child)
         parent[:] = children
         parents.extend(children)
@@ -371,7 +427,9 @@ def word_text(element: ET.Element) -> str:
             continue
         if node.tag == qname(W_NS, "t") and node.text:
             pieces.append(node.text)
-        elif node.tag == qname(W_NS, "tab"):
+        elif node.tag == qname(W_NS, "sym"):
+            pieces.append("\ufffd")  # not certain, and counted as unread
+        elif node.tag in {qname(W_NS, "tab"), qname(W_NS, "ptab")}:
             pieces.append("\t")
         elif node.tag in {qname(W_NS, "br"), qname(W_NS, "cr")}:
             pieces.append("\n")
@@ -448,7 +506,7 @@ def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list
                     style = word_paragraph_style(child)
                     if style and "heading" in style.casefold() and text:
                         # A label repeated on later rows: redacted, but counted only as the body text it also is.
-                        current_heading = redact_text(text, collections.Counter())
+                        current_heading = heading_label(redact_text(text, collections.Counter()))
                     pending_paragraphs.append((paragraph_index, text, current_heading))
                     rows.extend(visual_references(child, f"paragraph:{paragraph_index}", redactions))
                 elif child.tag == qname(W_NS, "tbl"):
@@ -504,17 +562,15 @@ def prepare_docx(path: Path, redactions: collections.Counter[str]) -> tuple[list
         if visuals:
             coverage["visuals"] = (f"pictures, drawings or embedded objects not rendered or inspected: {visuals}; "
                                    "inventory and embedded alternative text only")
-        unread = []
         if imports := sum(elements[tag] for tag in WORD_IMPORTS):
-            unread.append(f"imported or linked documents not read: {imports}")
+            add_unread(coverage, f"imported or linked documents not read: {imports}")
         if equations := elements[qname(MATH_NS, "oMath")]:
-            unread.append(f"equations not read: {equations}")
+            add_unread(coverage, f"equations not read: {equations}")
+        if values := sum(elements[tag] for tag in WORD_VALUES):
+            add_unread(coverage, f"symbols or form fields not read: {values}")
         if "word/comments.xml" in names:
-            notes = word_part(archive, "word/comments.xml").findall(qname(W_NS, "comment"))
-            if notes:
-                unread.append(f"comments not read: {len(notes)}")
-        if unread:
-            coverage["unread"] = "; ".join(unread)
+            if comments := word_part(archive, "word/comments.xml").findall(qname(W_NS, "comment")):
+                add_unread(coverage, f"comments not read: {len(comments)}")
 
         external: list[dict[str, str]] = []
         for name in sorted(item for item in names if item.endswith(".rels")):
@@ -614,13 +670,22 @@ class StaticHTMLCollector(html.parser.HTMLParser):
               "ul", "ol", "table", "tr", "blockquote", "dl", "dt", "dd", "figure", "figcaption"}
     HIDDEN = {"head", "script", "style", "noscript", "template"}
     VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+    # End tags that HTML lets authors omit: other content ends the head, and these end an open <p> in the same scope.
+    HEAD_CONTENT = {"base", "link", "meta", "noscript", "script", "style", "template", "title"}
+    ENDS_P = (BLOCKS - {"body", "caption", "td", "th", "tr"}) | {"address", "center", "details", "fieldset", "form", "hr", "menu"}
+    P_SCOPE = {"button", "caption", "object", "table", "td", "template", "th"}
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.blocks: list[tuple[str, str]] = []
         self.current_tag: str | None = None
         self.current: list[str] = []
-        self.stack: list[tuple[str, bool]] = []
+        # Per open element: tag, whether hidden, the nearest block, and the position of the <p> that a block would end.
+        self.stack: list[tuple[str, bool, str, int | None]] = []
+        self.open: collections.Counter[str] = collections.Counter()
+        self.hiding: int | None = None  # position of the element that hides, and whether it hid text
+        self.hid_text = False
+        self.unclosed = 0  # hiding elements ended only by another one or the file, so they may have hidden too much
         self.references: list[dict[str, str]] = []
 
     def flush(self) -> None:
@@ -631,8 +696,27 @@ class StaticHTMLCollector(html.parser.HTMLParser):
         self.current_tag = None
         self.current = []
 
+    def end(self, position: int) -> None:
+        """End the element at this position, and with it everything still open inside."""
+        if any(tag in self.BLOCKS and not hidden for tag, hidden, *_ in self.stack[position:]):
+            self.flush()
+        if self.hiding is not None and self.hiding >= position:
+            self.unclosed += self.hid_text and self.hiding > position
+            self.hiding = None
+        self.open.subtract(tag for tag, *_ in self.stack[position:])
+        del self.stack[position:]
+
+    def finish(self) -> None:
+        self.close()
+        self.flush()
+        self.unclosed += self.hid_text and self.hiding is not None
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.casefold()
+        if self.stack and self.stack[-1][0] == "head" and tag not in self.HEAD_CONTENT:
+            self.end(len(self.stack) - 1)
+        if self.stack and tag in self.ENDS_P and self.stack[-1][3] is not None:
+            self.end(self.stack[-1][3])
         attr = {key.casefold(): value or "" for key, value in attrs}
         if tag in {"a", "img", "iframe", "link", "script"}:
             key = "href" if "href" in attr else "src" if "src" in attr else None
@@ -648,7 +732,13 @@ class StaticHTMLCollector(html.parser.HTMLParser):
         if tag in self.BLOCKS and not hidden:
             self.flush()
         if tag not in self.VOID:
-            self.stack.append((tag, hidden))
+            position = len(self.stack)
+            _, _, block, paragraph = self.stack[-1] if self.stack else ("", False, "text", None)
+            self.stack.append((tag, hidden, tag if tag in self.BLOCKS else block,
+                               position if tag == "p" else None if tag in self.P_SCOPE else paragraph))
+            self.open[tag] += 1
+            if hidden and self.hiding is None:
+                self.hiding, self.hid_text = position, False
         elif tag in {"br", "hr"} and not hidden:
             self.handle_data("\n")
 
@@ -659,18 +749,22 @@ class StaticHTMLCollector(html.parser.HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.casefold()
-        for index in range(len(self.stack) - 1, -1, -1):
-            if self.stack[index][0] == tag:
-                if any(item in self.BLOCKS and not hidden for item, hidden in self.stack[index:]):
-                    self.flush()
-                del self.stack[index:]
-                break
+        if self.open[tag]:  # so the search always ends what it passes, and the time stays linear
+            position = len(self.stack) - 1
+            while self.stack[position][0] != tag:
+                position -= 1
+            self.end(position)
+        elif tag == "p" and not (self.stack and self.stack[-1][1]):
+            self.flush()  # its <p> was ended by a block, but the text before and after it is still apart
 
     def handle_data(self, data: str) -> None:
+        if self.stack and self.stack[-1][0] == "head" and data.strip():
+            self.end(len(self.stack) - 1)
         if self.stack and self.stack[-1][1]:
+            self.hid_text = self.hid_text or bool(data.strip())
             return
         if self.current_tag is None:
-            self.current_tag = next((tag for tag, _ in reversed(self.stack) if tag in self.BLOCKS), "text")
+            self.current_tag = self.stack[-1][2] if self.stack else "text"
         self.current.append(data)
 
 
@@ -681,34 +775,81 @@ def legacy_code_page() -> str:
     return page if re.fullmatch(r"cp125\d", page) else "cp1252"
 
 
-def utf16_without_mark(payload: bytes) -> str | None:
-    """UTF-16 without a byte-order mark needs strong evidence, because almost any bytes decode as UTF-16: at least
-    half of the code units have a zero high byte, as in Latin text, and practically none has a zero low byte."""
-    even, odd = payload[0::2].count(0), payload[1::2].count(0)
-    for encoding, high, low in (("utf-16-le", odd, even), ("utf-16-be", even, odd)):
-        if high and high * 4 >= len(payload) and low * 50 <= high:
-            return encoding
+def control_count(payload: bytes) -> int:
+    return len(payload) - len(payload.translate(None, CONTROL_BYTES))
+
+
+def utf16_alphabet(payload: bytes) -> str | None:
+    """UTF-16 without a byte-order mark needs strong evidence, because almost any bytes decode as UTF-16. In text of
+    an alphabet more than half of the high bytes are controls (0 for Latin, 4 for Cyrillic), and hardly a low byte is 0."""
+    if len(payload) % 2:
+        return None
+    halves = payload[0::2], payload[1::2]
+    controls = [control_count(half) for half in halves]
+    high = int(controls[1] >= controls[0])
+    if controls[high] * 4 > len(payload) and halves[1 - high].count(0) * 50 <= controls[high]:
+        return "utf-16-le" if high else "utf-16-be"
+    return None
+
+
+def utf16_cjk(payload: bytes) -> str | None:
+    """The same for Chinese, Japanese and Korean, when the bytes are no other text: they include controls as well as
+    bytes above 127, and nearly every character is a common one. (Other text read as UTF-16 looks Chinese too, except
+    at its spaces.)"""
+    above = len(payload.translate(None, bytes(range(128))))
+    if control_count(payload) * 100 >= len(payload) and above * 20 >= len(payload):
+        for encoding in ("utf-16-le", "utf-16-be"):
+            try:
+                text = payload.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+            others = re.sub(r"[\t\n\r -~\u2010-\u2027\u3000-\u30ff\u4e00-\u9fff\uac00-\ud7a3\uff00-\uffef]+", "", text)
+            if len(others) * 20 <= len(text):
+                return encoding
     return None
 
 
 def decode_text_file(path: Path) -> tuple[str, dict[str, str]]:
-    """The text, and the coverage entries that say how it was decoded. Bytes that are not Unicode text do not name
-    their code page, so that one is assumed, and the coverage says so."""
+    """The text, and the coverage entries that say how it was decoded. Zero characters show that a file is not what it
+    was read as, so redaction could miss anything in it: it is refused, unless they are only padding."""
     size = path.stat().st_size
     if size > MAX_TEXT_FILE_BYTES:
         raise PrepareError(f"text file exceeds {MAX_TEXT_FILE_BYTES} byte safety ceiling")
-    payload = path.read_bytes()
-    marked = payload.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
-    wide = "utf-16" if marked else utf16_without_mark(payload)
+    text, coverage = decode_text(path.read_bytes(), path.name)
+    unpadded = re.sub("\0{4,}", " ", text)
+    if "\0" in unpadded:
+        raise PrepareError(f"text contains zero bytes, so its encoding is unknown or mixed: {path.name}")
+    if unpadded != text:
+        add_unread(coverage, f"zero characters (padding) not read: {text.count(chr(0))}")
+    return unpadded, coverage
+
+
+def decode_text(payload: bytes, name: str) -> tuple[str, dict[str, str]]:
+    """Bytes that are not Unicode text do not name their code page, so that one is assumed, and the coverage says so."""
+    if payload.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):  # first: one of them begins like UTF-16
+        wide = "utf-32"
+    elif payload.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        wide = "utf-16"
+    else:
+        wide = utf16_alphabet(payload)
     if wide:
         try:
             return payload.decode(wide), {"encoding": wide}
         except UnicodeDecodeError as exc:
-            raise PrepareError(f"UTF-16 text is damaged or mixed with another encoding: {path.name}") from exc
+            raise PrepareError(f"{wide[:6].upper()} text is damaged or mixed with another encoding: {name}") from exc
     try:
-        return payload.decode("utf-8-sig"), {"encoding": "utf-8-sig"}
+        text = payload.decode("utf-8-sig")
     except UnicodeDecodeError:
-        pass
+        text = None
+    if (text is None or "\0" in text) and (wide := utf16_cjk(payload)):
+        return payload.decode(wide), {"encoding": wide}
+    if text is not None:
+        return text, {"encoding": "utf-8-sig"}
+    if payload.startswith(codecs.BOM_UTF8):
+        text = payload.decode("utf-8-sig", errors="replace")
+        replaced = text.count("\ufffd") - payload.count("\ufffd".encode())
+        return text, {"encoding": "utf-8-sig",
+                      "encoding_basis": f"byte-order mark; imperfect, invalid bytes replaced: {replaced}"}
     basis = "assumed; the file has no byte-order mark and is not valid UTF-8"
     page = legacy_code_page()
     for encoding in dict.fromkeys((page, "cp1252")):
@@ -726,8 +867,7 @@ def prepare_html(path: Path, redactions: collections.Counter[str]) -> tuple[list
     collector = StaticHTMLCollector()
     try:
         collector.feed(text)
-        collector.close()
-        collector.flush()
+        collector.finish()
     except Exception as exc:
         raise PrepareError(f"HTML parsing failed: {type(exc).__name__}") from exc
     rows: list[dict[str, Any]] = []
@@ -735,7 +875,7 @@ def prepare_html(path: Path, redactions: collections.Counter[str]) -> tuple[list
     for index, (tag, value) in enumerate(collector.blocks, 1):
         value = redact_text(value, redactions)
         if tag.startswith("h") and len(tag) == 2:
-            current_heading = clean_text(value)
+            current_heading = heading_label(clean_text(value))
         for part_index, part in enumerate(bounded_text(value), 1):
             row: dict[str, Any] = {
                 "type": "html_block",
@@ -757,7 +897,7 @@ def prepare_html(path: Path, redactions: collections.Counter[str]) -> tuple[list
                 ],
             }
         )
-    return rows, {
+    coverage = {
         **encoding,
         "visible_and_inline_code_blocks": len(collector.blocks),
         "references": len(collector.references),
@@ -765,6 +905,9 @@ def prepare_html(path: Path, redactions: collections.Counter[str]) -> tuple[list
         "visibility": "static text in document order; hidden attributes and inline display:none/visibility:hidden omitted; external CSS and rendering not evaluated",
         "external_resources": "not fetched",
     }
+    if collector.unclosed:
+        add_unread(coverage, f"text after hidden elements without an end tag not read: {collector.unclosed}")
+    return rows, coverage
 
 
 def infer_delimiter(sample: str) -> str:
@@ -809,7 +952,6 @@ def summarize_table_rows(
     """Aggregate (row, repetition) pairs; a cell is its text and the number it counts as, if any. A repeated row
     weighs as if it were written out, but is never expanded."""
     column_count = len(headers)
-    missing = [0] * column_count
     nonempty = [0] * column_count
     numeric_count = [0] * column_count
     products: list[list[float]] = [[] for _ in range(column_count)]
@@ -819,10 +961,9 @@ def summarize_table_rows(
     for row, repeat in rows:
         row_count += repeat
         found: collections.Counter[str] = collections.Counter()
-        for index in range(column_count):
-            value, number = row[index] if index < len(row) else ("", None)
+        # Only cells that exist take time; many short rows under a wide header do not multiply.
+        for index, (value, number) in zip(range(column_count), row):
             if not value.strip():
-                missing[index] += repeat
                 continue
             nonempty[index] += repeat
             if number is not None:
@@ -842,17 +983,17 @@ def summarize_table_rows(
             "name": labels[index] or f"column_{index + 1}",
             "sensitive_name": bool(SENSITIVE_COLUMN_RE.search(clean_text(header))),
             "nonempty": nonempty[index],
-            "missing": missing[index],
+            "missing": row_count - nonempty[index],
             "numeric_count": numeric_count[index],
         }
         if numeric_count[index] and not column["sensitive_name"]:
-            total = math.fsum(products[index])
-            column["numeric_summary"] = {
-                "min": lowest[index],
-                "max": highest[index],
-                "sum": total,
-                "mean": total / numeric_count[index],
-            }
+            column["numeric_summary"] = {"min": lowest[index], "max": highest[index]}
+            try:
+                total = math.fsum(products[index])
+            except (OverflowError, ValueError):  # beyond the largest number there is no sum or mean to give
+                total = math.inf
+            if math.isfinite(total):
+                column["numeric_summary"].update({"sum": total, "mean": total / numeric_count[index]})
         columns.append(column)
     return {"columns": columns, "headers": labels}, row_count
 
@@ -881,7 +1022,7 @@ def prepare_csv(path: Path, redactions: collections.Counter[str]) -> tuple[list[
         **encoding,
         "rows": count,
         "columns": len(headers),
-        "raw_rows": "not retained",
+        "raw_rows": "not retained, except the first row, which is kept as the column names",
         "formulas": "not evaluated",
     }
 
@@ -901,6 +1042,9 @@ def ods_cell(cell: ET.Element) -> tuple[str, float | None]:
     kind = cell.attrib.get(qname(ODS_OFFICE_NS, "value-type"))
     stored = cell.attrib.get(qname(ODS_OFFICE_NS, "value"), "") if kind in {"float", "currency", "percentage"} else ""
     number = numeric(stored)
+    if number is not None and (re.fullmatch(r"#[^\W\d_]\S*", text) or
+                               number == 0 and re.fullmatch(r"[^\W\d_]+ ?: ?5\d\d", text)):
+        return text, None  # an error such as #DIV/0! or Err:502, stored as 0
     if number is None:
         return text, None if kind in {"date", "time", "boolean"} else numeric(text)
     # A number that is stored but not displayed is content too. One long enough for a secret pattern (40 digits) is
@@ -1015,7 +1159,7 @@ def prepare_ods(path: Path, redactions: collections.Counter[str]) -> tuple[list[
         "archive": archive_info,
         "sheets": sheet_count,
         "logical_rows": total_logical_rows,
-        "raw_rows": "not retained",
+        "raw_rows": "not retained, except the first filled row of each sheet, which is kept as the column names",
         "formulas": "counted as inert text; not evaluated",
         "external_data": "not refreshed or followed",
         **({"unread": f"comments not read: {len(comments)}"} if comments else {}),
@@ -1298,9 +1442,7 @@ def make_prepared(
     if not any(has_body_content(row) for row in content_rows):
         # Nothing was found: either there is nothing (white space or a byte-order mark at most), or it was not read.
         if path.read_bytes().strip(b"\xef\xbb\xbf\xff\xfe \t\r\n"):
-            coverage["unread"] = "; ".join(filter(None, (
-                coverage.get("unread"),
-                "no text was found in the document body; text stored in an unknown form is not read")))
+            add_unread(coverage, "no text was found in the document body; text stored in an unknown form is not read")
         else:
             coverage["content"] = "none; the file is empty"
     summary = redact_text(str(source.get("summary", "")), redactions)
