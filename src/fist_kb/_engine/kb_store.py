@@ -132,8 +132,12 @@ def json_bytes(value: Any) -> bytes:
 
 
 def jsonl_bytes(rows: Iterable[dict[str, Any]]) -> bytes:
-    return "".join(json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
-                   for row in rows).encode("utf-8")
+    """One JSON object per line. JSON leaves three other line separators as they are; versions before 0.4.5 (Seed v09)
+    split lines at them too and then could not read the file, so they are written escaped."""
+    text = "".join(json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n" for row in rows)
+    for separator in ("\u0085", "\u2028", "\u2029"):
+        text = text.replace(separator, f"\\u{ord(separator):04x}")
+    return text.encode("utf-8")
 
 
 def read_json_file(path: Path) -> Any:
@@ -152,7 +156,7 @@ def parse_jsonl(data: bytes, label: str) -> list[dict[str, Any]]:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise KBError("invalid_encoding", f"{label} is not UTF-8") from exc
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(text.split("\n"), 1):  # splitlines() would also cut inside a text
         if not line.strip():
             continue
         row = strict_loads(line, f"{label} line {number}")
@@ -550,7 +554,7 @@ def prepared_check(source: dict[str, Any]) -> dict[str, Any]:
         return {"status": "missing", "path": source["preparation"]["path"]}
     data = path.read_bytes()
     prep = source["preparation"]
-    first = next((line for line in data.decode("utf-8", errors="replace").splitlines() if line.strip()), "")
+    first = next((line for line in data.decode("utf-8", errors="replace").split("\n") if line.strip()), "")
     try:
         meta = json.loads(first)
     except ValueError:

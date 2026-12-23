@@ -444,6 +444,29 @@ class CommitSafetyTest(unittest.TestCase):
                 self.assertEqual([name for name in self.files(kb) if name.endswith(".tmp")], [])
                 self.assertEqual(kb.cli("admin", "recover")["repair"], None)
 
+    def test_line_separators_inside_a_text_do_not_cut_a_record(self):
+        kb = self.filled(evidence=True)
+        text = "one\u2028two\u2029three\u0085four"
+        self.assertEqual(kb.write({"changes": [new("observed_fact", "Pasted", text), {"log": {"id": "TASK-0001", "text": text}}]})
+                         ["outcome"], "committed")
+        (kb.root / "a.md").write_text("# Heron\n\n" + text + " heron\n", encoding="utf-8")
+        kb.write({"changes": [{"source": {"locator": {"type": "file", "path": str(kb.root / "a.md")}, "revises": "SRC-0001",
+                                          "reason": "r", "record_ids": ["TASK-0001"], "history_unavailable_reason": "x"}}]})
+        self.assertTrue(kb.read({"query": "three heron"})["ok"])
+        self.assertEqual(kb.read({"ids": ["FACT-0001"]})["results"][0]["statement"], text)
+        raw = (kb.kb / "records.jsonl").read_text(encoding="utf-8")
+        self.assertEqual(len(raw.splitlines()), raw.count("\n"), "an older version reads the file too")
+        # As versions before 0.4.5 wrote it, and could then not read it any more.
+        records = raw.replace("\\u2028", "\u2028").replace("\\u2029", "\u2029").replace("\\u0085", "\u0085").encode()
+        (kb.kb / "records.jsonl").write_bytes(records)
+        core = json.loads((kb.kb / "core.json").read_text(encoding="utf-8"))
+        core["state_files"]["records"] = hashlib.sha256(records).hexdigest().upper()
+        (kb.kb / "core.json").write_text(json.dumps(core, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(kb.read({"ids": ["FACT-0001"]})["results"][0]["statement"], text)
+        self.assertEqual(kb.write({"changes": [{"log": {"id": "FACT-0001", "text": "x"}}]})["outcome"], "committed")
+        (kb.kb / "core.json").write_text("[]", encoding="utf-8")
+        self.assertEqual(kb.cli("admin", "recover")["core_error"]["code"], "invalid_state")
+
     def test_recovery_undoes_what_cannot_be_finished_and_invents_nothing(self):
         kb = self.filled()
         before = self.files(kb)
@@ -1219,6 +1242,140 @@ class OperationShapeHintTest(unittest.TestCase):
                 self.assertEqual(error["code"], code)
                 self.assertRegex(error["hint"], key + r' belongs beside changes, .*\{"changes": \[\.\.\.\], "' + key + '": ')
         self.assertEqual(kb.state_bytes(), before)
+
+
+class ShortFormTest(unittest.TestCase):
+    """{"do": WORD, ...}: one job per call with plain values; the same commit as the changes it stands for."""
+
+    def call(self, kb: KB, **request) -> dict:
+        return kb.write(request, host=False)  # The caller gives expect_revision itself, as over MCP.
+
+    def refused(self, kb: KB, code: str, hint: str, **request) -> dict:
+        before = kb.state_bytes()
+        result = self.call(kb, **request)
+        self.assertEqual((result["outcome"], result["error"]["code"]), ("not_written", code), result)
+        self.assertRegex(result["error"]["hint"], hint)
+        self.assertNotRegex(json.dumps(result), r"change \d", "the caller wrote no list of changes")
+        self.assertEqual(kb.state_bytes(), before)
+        return result["error"]
+
+    def committed(self, kb: KB, **request) -> dict:
+        result = self.call(kb, **request)
+        self.assertEqual(result["outcome"], "committed", result)
+        return result
+
+    def filled(self) -> KB:
+        kb = KB(self)
+        self.committed(kb, do="new", kind="task", title="First", statement="Synthetic", step="a", next="b",
+                       current_task="new", expect_revision=1)
+        return kb
+
+    def test_each_job_is_one_write_with_exactly_what_was_given(self):
+        kb = self.filled()
+        self.assertEqual(kb.cli("admin", "export")["core"]["current_task"], "TASK-0001")
+        self.committed(kb, do="log", id="TASK-0001", log="A note č")
+        self.committed(kb, do="update", id="TASK-0001", expect_revision=3, step="two", next="three", log="Moved on")
+        created = self.committed(kb, do="new", kind="owner_decision", title="Semicolons", statement="Use them.", quote="Use ;",
+                                 topics="imports, csv_import tests", related="TASK-0001", origin_type="owner_message",
+                                 origin_by="Owner", note="why")
+        self.assertEqual(created["ids"], {"new": "DEC-0001"})
+        second = self.committed(kb, do="new", kind="task", title="Second", statement="Synthetic")
+        self.committed(kb, do="update", id="TASK-0001", expect_revision=second["revision"], status="completed",
+                       current_task="TASK-0002", log="Done")
+        export = kb.cli("admin", "export")
+        rows = {row["id"]: row for row in export["records"]}
+        self.assertEqual([rows["TASK-0001"][key] for key in ("status", "step", "next")], ["completed", "two", "three"])
+        self.assertEqual({key: rows["DEC-0001"][key] for key in ("topics", "related", "origin", "quote")},
+                         {"topics": ["imports", "csv_import", "tests"], "related": ["TASK-0001"], "quote": "Use ;",
+                          "origin": {"type": "owner_message", "by": "Owner"}})
+        self.assertEqual([entry["text"] for entry in export["journal"] if entry["type"] == "log"],
+                         ["A note č", "Moved on", "Done"])
+        self.assertEqual((export["core"]["current_task"], export["core"]["revision"]), ("TASK-0002", 7))
+        self.committed(kb, do="update", id="TASK-0002", expect_revision=7, status="cancelled", current_task="none")
+        self.assertIsNone(kb.cli("admin", "export")["core"]["current_task"])
+        self.committed(kb, do="update", id="TASK-0001", expect_revision=8, current_task="TASK-0001")
+        self.assertEqual(kb.cli("admin", "export")["core"]["current_task"], "TASK-0001")
+
+    def test_a_surplus_argument_is_refused_and_told_where_it_belongs(self):
+        kb = self.filled()
+        cases = [
+            ({"do": "log", "id": "TASK-0001", "log": "x", "step": "y"}, "do=update"),
+            ({"do": "log", "id": "TASK-0001", "log": "x", "title": "y"}, "do=new, without id"),
+            ({"do": "log", "id": "TASK-0001", "log": "x", "origin_type": "source"}, "Only a new record"),
+            ({"do": "log", "id": "TASK-0001", "text": "x"}, "given as log"),
+            ({"do": "update", "id": "TASK-0001", "title": "x", "statement": "y", "expect_revision": 2}, "do=new, without id"),
+            ({"do": "update", "id": "TASK-0001", "topics": "x", "expect_revision": 2}, "adds without replacing"),
+            ({"do": "update", "id": "TASK-0001", "limits": "x", "expect_revision": 2}, "use changes"),
+            ({"do": "new", "id": "TASK-0001", "kind": "task", "title": "x", "statement": "y"}, "Leave id out"),
+            ({"do": "new", "kind": "task", "title": "x", "statement": "y", "log": "z"}, "do=log"),
+            ({"do": "new", "kind": "observed_fact", "title": "x", "statement": "y", "step": "z"}, "do=new takes: .*evidence"),
+            ({"do": "new", "kind": "open_question", "title": "x", "statement": "y", "options": "a, b"}, "no plain text"),
+            ({"do": "log", "id": "TASK-0001", "log": "x", "changes": []}, "one job with do"),
+            ({"do": "log", "id": "TASK-0001"}, "takes: id, log"), ({"do": "update", "id": "TASK-0001", "log": "x"}, "do=log"),
+            ({"do": "new", "title": "x", "statement": "y"}, "^Kinds: "), ({"do": "finish", "id": "TASK-0001"}, "mean update"),
+            ({"id": "TASK-0001", "log": "x"}, "start with do"), ({}, "do is log, update or new"),
+        ]
+        for request, hint in cases:
+            with self.subTest(request=request):
+                self.refused(kb, "request_invalid", hint, **request)
+        self.refused(kb, "kind_invalid", "mean observed_fact", do="new", kind="fact", title="x", statement="y")
+
+    def test_blank_and_null_are_never_stored(self):
+        kb = self.filled()
+        for value in ("", "  ", "null", " NULL ", None):
+            with self.subTest(value=value):
+                for key in ("step", "next", "stop", "status", "log"):
+                    request = {"step": "x", key: value}
+                    self.refused(kb, "value_invalid", f"Leave {key} out", do="update", id="TASK-0001", expect_revision=2, **request)
+                self.refused(kb, "value_invalid", "The word none", do="update", id="TASK-0001", expect_revision=2, current_task=value)
+                self.refused(kb, "value_invalid", "Leave topics out", do="new", kind="task", title="x", statement="y", topics=value)
+        self.refused(kb, "value_invalid", "one plain text", do="log", id="TASK-0001", log={"text": "x"})
+        self.refused(kb, "value_invalid", "Leave topics out", do="new", kind="task", title="x", statement="y", topics="a, null")
+
+    def test_only_the_current_task_hands_over(self):
+        kb = self.filled()
+        self.committed(kb, do="new", kind="task", title="Second", statement="Synthetic")
+        for target in ("none", "TASK-0001"):
+            self.refused(kb, "value_invalid", "Leave current_task out", do="update", id="TASK-0002", expect_revision=3,
+                         status="completed", current_task=target)
+        self.refused(kb, "value_invalid", "belongs to do=new", do="update", id="TASK-0001", expect_revision=3, current_task="new")
+        for kind, target in (("task", "TASK-0001"), ("task", "none"), ("observed_fact", "new")):
+            self.refused(kb, "value_invalid", "the word new", do="new", kind=kind, title="x", statement="y",
+                         current_task=target, expect_revision=3)
+
+    def test_what_replaces_needs_the_revision_that_was_read(self):
+        kb = self.filled()
+        for request in ({"do": "update", "id": "TASK-0001", "step": "x"},
+                        {"do": "new", "kind": "task", "title": "x", "statement": "y", "current_task": "new"}):
+            error = self.refused(kb, "revision_required", "Never simply take the newest", **request)
+            self.assertNotIn("changes", error["hint"])
+        for number in (99, 0, True, "2"):
+            error = self.refused(kb, "request_invalid", "last read", do="update", id="TASK-0001", step="x", expect_revision=number)
+            self.assertNotRegex(json.dumps(error), r"\b2 *(?:is the|\.)|to 2\b", "the newest revision is not given away")
+        logged = self.committed(kb, do="log", id="TASK-0001", log="My own note")
+        self.assertEqual(logged["previous_revisions"], {"TASK-0001": 2})
+        self.committed(kb, do="update", id="TASK-0001", step="second", expect_revision=2)  # A log replaced nothing.
+        error = self.refused(kb, "stale_target", "Read the record again", do="update", id="TASK-0001", step="third", expect_revision=2)
+        self.assertEqual([entry["rev"] for entry in error["written_since"]], [4])
+        self.refused(kb, "stale_target", "Read again", do="new", kind="task", title="x", statement="y", current_task="new",
+                     expect_revision=1)
+
+    def test_a_resend_preview_and_changes_mean_the_same(self):
+        kb = self.filled()
+        request = {"do": "update", "id": "TASK-0001", "expect_revision": 2, "status": "completed", "current_task": "none",
+                   "log": "Done", "request_id": "r-1"}
+        preview = self.call(kb, **request, preview=True)
+        self.assertEqual(preview["outcome"], "preview", preview)
+        self.assertEqual(self.call(kb, confirm=preview["preview_id"])["outcome"], "committed")
+        after = kb.state_bytes()
+        again = self.call(kb, **request)
+        self.assertEqual((again["repeated"], again["revision"]), (True, 3), "found before the task is seen to be no longer current")
+        long = {"expect_revision": 2, "request_id": "r-1", "changes": [
+            {"status": {"id": "TASK-0001", "status": "completed"}}, {"log": {"id": "TASK-0001", "text": "Done"}},
+            {"core": {"current_task": None}}]}
+        self.assertTrue(self.call(kb, **long)["repeated"], "both forms are one request")
+        self.assertEqual(self.call(kb, **{**request, "log": "Other"})["error"]["code"], "request_id_conflict")
+        self.assertEqual(kb.state_bytes(), after)
 
 
 class RefusalHintTest(unittest.TestCase):

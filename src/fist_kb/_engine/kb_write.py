@@ -56,6 +56,12 @@ KIND_MEANS = {"observed_fact": "something seen or checked", "inference": "a conc
               "recommendation": "advice for later work", "assumption": "taken as true without a check",
               "owner_decision": "the owner decided it"}
 ORIGIN_KEYS = {"type", "by", "at", "channel", "reason"}
+# The short form: {"do": WORD, ...}, one job for one record, every argument a plain value. short_form() turns it into
+# changes before anything else happens, so every rule for changes holds for it too.
+SHORT_REQUEST = {"do", "by", "note", "request_id", "preview", "expect_revision"}
+SHORT_UPDATE = ("step", "next", "stop", "status", "current_task")
+SHORT_ORIGIN = ("type", "by", "at", "channel")
+PLAIN_TYPES, LIST_TYPES = {"title", "statement", "text", "quote"}, {"topics", "ids", "source_ids"}
 ORIGIN_HINT = (f"origin takes \"type\" (required, one of {', '.join(SCHEMA['origin_types'])}) and optional \"by\", "
                "\"at\", \"channel\" and \"reason\", all text; a free remark goes in \"reason\". Example: "
                "{\"type\": \"owner_message\", \"by\": \"Owner name\", \"at\": \"2026-12-21\", \"channel\": \"chat\"}")
@@ -95,11 +101,148 @@ def failure(progress: dict[str, Any], error: dict[str, Any]) -> dict[str, Any]:
 
 def _write(request: Any, progress: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(request, dict):
-        raise KBError("request_invalid", "a write request is one JSON object", "Send {\"changes\": [...]}.")
+        raise KBError("request_invalid", "a write request is one JSON object",
+                      "Send {\"do\": \"log\", \"id\": \"TASK-0001\", \"log\": \"...\"} or {\"changes\": [...]}.")
+    if "do" not in request:
+        return write_changes(request, progress)
+    word = request["do"]
+    changes, current = short_form(request)
+    try:
+        return write_changes(changes, progress, current)
+    except KBError as exc:
+        raise in_short_words(exc, word) from exc
+
+
+def short_form(request: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """The request with changes that a short call stands for, and the task that must be the current one for it. An
+    argument that does not belong to the word is refused, never dropped: it may show that something else was meant."""
+    def refuse(message: str, hint: str, code: str = "request_invalid") -> KBError:
+        return KBError(code, message, hint)
+
+    word = request["do"]
+    if word not in ("log", "update", "new"):
+        meant = {"set": "update", "status": "update", "change": "update", "progress": "update", "finish": "update",
+                 "complete": "update", "note": "log", "add_log": "log", "create": "new", "record": "new"}.get(str(word).casefold())
+        raise refuse(f"do must be log, update or new, not {shown(word)}", (f"Did you mean {meant}? " if meant else "") +
+                     "log adds a note to a record, update changes a task or a status, new creates a record.")
+    if mixed := [key for key in ("changes", "confirm") if key in request]:
+        raise refuse(f"do and {mixed[0]} cannot be in one request", "Send one job with do, or everything in changes.")
+    given = {key: value for key, value in request.items() if key not in SHORT_REQUEST}
+    kind = given.get("kind")
+    if word == "new":
+        if not isinstance(kind, str) or kind not in KINDS:
+            raise refuse(f"unknown kind {shown(kind)}" if "kind" in given else "do=new needs kind, title and statement",
+                         did_you_mean("kind", kind, KINDS) + f"Kinds: {', '.join(KINDS)}.",
+                         "kind_invalid" if "kind" in given else "request_invalid")
+        fields = [field for field in store.kind_fields(kind) if FIELD_TYPES[field] in PLAIN_TYPES | LIST_TYPES]
+        allowed = ["kind", *fields, "status", "current_task", *(f"origin_{key}" for key in SHORT_ORIGIN)]
+        needed = ["title", "statement"]
+    else:
+        allowed, needed = (["id", "log"], ["id", "log"]) if word == "log" else (["id", *SHORT_UPDATE, "log"], ["id"])
+    for key in given:
+        if key not in allowed:
+            raise refuse(f"do={word} takes no {shown(key)}", surplus_hint(word, key, allowed))
+    values: dict[str, Any] = {}
+    for key, value in given.items():
+        plain_list = key != "current_task" and FIELD_TYPES.get(key) in LIST_TYPES
+        items = re.split(r"[,\s]+", value.strip()) if plain_list and isinstance(value, str) else value
+        items = [item for item in items if item] if plain_list and isinstance(items, list) else [value]
+        if not items or any(not isinstance(item, str) or not item.strip() or item.strip().casefold() == "null" for item in items):
+            text = isinstance(value, str) or value is None
+            raise refuse(f"{key} is {'empty' if text and not str(value or '').strip() else shown(value)}",
+                         "The word none clears the current task; leave current_task out to keep it." if key == "current_task" else
+                         f"Leave {key} out when it does not apply." if text or value == [] else
+                         f"{key} is one plain text" + (", for example \"imports, tests\"." if plain_list else "."), "value_invalid")
+        values[key] = items if plain_list else value
+    if missing := [key for key in needed if key not in values]:
+        raise refuse(f"do={word} needs {' and '.join(missing)}", f"do={word} takes: {', '.join(allowed)}.")
+    result = {key: value for key, value in request.items() if key in SHORT_REQUEST and key != "do"}
+    task, current = values.pop("current_task", None), None
+    if word == "log":
+        return {**result, "changes": [{"log": {"id": values["id"], "text": values["log"]}}]}, None
+    if word == "new":
+        if task is not None and (task != "new" or kind != "task"):
+            raise refuse(f"current_task is {shown(task)}", "With do=new and kind=task, current_task is the word new, which makes the "
+                         "created task the current one; otherwise leave it out.", "value_invalid")
+        origin = {key: values.pop(f"origin_{key}") for key in SHORT_ORIGIN if f"origin_{key}" in values}
+        types = SCHEMA["origin_types"]
+        if origin and origin.get("type") not in types:
+            raise refuse(f"origin_type {shown(origin['type'])} is not an origin type" if "type" in origin else
+                         "origin_type is missing", did_you_mean("origin", origin.get("type"), types) +
+                         f"origin_type is one of {', '.join(types)}. Leave all origin_ arguments out if you do not know it.",
+                         "value_invalid")
+        record = {"ref": "new", **values, **({"origin": origin} if origin else {})}
+        return {**result, "changes": [{"new": record}, *([{"core": {"current_task": "$new"}}] if task else [])]}, None
+    rid, fields = values["id"], {key: values[key] for key in ("step", "next", "stop") if key in values}
+    if not fields and "status" not in values and task is None:
+        raise refuse(f"do=update needs at least one of {', '.join(SHORT_UPDATE)}", "For a note alone use do=log.")
+    if task == "new":
+        raise refuse("current_task is 'new'", "The word new belongs to do=new. Here it is a task's ID, or none.", "value_invalid")
+    if values.get("status") == "superseded":
+        raise refuse("superseded needs the newer record", "Use changes: " + json.dumps({"changes": [{"status": {
+            "id": rid, "status": "superseded", "by": "NEWER_ID"}}]}) + ", with expect_revision.", "value_invalid")
+    if task is not None and task != rid:
+        current = rid  # Only the task that is the current one may hand over to another one, or to none.
+        task = None if task.strip().casefold() == "none" else task
+    changes = [*([{"set": {"id": rid, "fields": fields}}] if fields else []),
+               *([{"status": {"id": rid, "status": values["status"]}}] if "status" in values else []),
+               *([{"log": {"id": rid, "text": values["log"]}}] if "log" in values else []),
+               *([{"core": {"current_task": task}}] if "current_task" in given else [])]
+    return {**result, "changes": changes}, current
+
+
+def surplus_hint(word: str, key: str, allowed: list[str]) -> str:
+    """Where an argument belongs that a word of the short form does not take."""
+    takes = f"do={word} takes: {', '.join(allowed)}."
+    if word == "new":
+        if key == "id":
+            return "Leave id out: the KB gives the new record its ID. To change an existing record use do=update without kind."
+        if key == "log":
+            return "Create the record first, then add the note with do=log and the ID from the answer."
+        if key in {"options", "resolution", "origin"}:
+            return ("origin is given as origin_type, origin_by, origin_at and origin_channel." if key == "origin" else
+                    f"{key} is no plain text: use changes with the new operation.")
+        return takes
+    if key in {"kind", "title", "statement"}:
+        return "To create a record use do=new, without id. To rewrite the text of a record use changes: " \
+            "{\"changes\": [{\"set\": {\"id\": \"ID\", \"fields\": {\"statement\": \"...\"}}}], \"expect_revision\": N}."
+    if word == "log" and key in SHORT_UPDATE:
+        return f"log only adds a note. To change {key} use do=update; it takes the note too, as log."
+    if key == "text":
+        return "The note is given as log."
+    if key in {"topics", "related"}:
+        return "A list is changed with changes, which adds without replacing: " \
+            f"{{\"changes\": [{{\"add\": {{\"id\": \"ID\", \"field\": \"{key}\", \"items\": [\"...\"]}}}}]}}."
+    if key.startswith("origin"):
+        return "Only a new record takes an origin here. For the origin of a note use changes with the log operation."
+    if key in FIELD_TYPES:
+        return f"To change {key} use changes: {{\"changes\": [{{\"set\": {{\"id\": \"ID\", \"fields\": {{\"{key}\": ...}}}}}}], " \
+            "\"expect_revision\": N}. " + takes
+    return takes
+
+
+def in_short_words(exc: KBError, word: str) -> KBError:
+    """The refusal of a short call without the places and shapes of changes, which its caller never wrote."""
+    details = {key: value for key, value in exc.details.items() if key != "change"}
+    message, hint = re.sub(r"^change \d+:? ", "", str(exc)), exc.hint
+    if exc.code == "revision_required":
+        message = f"do={word} replaces stored values here and needs expect_revision"
+        hint = "Add expect_revision: the number that revision had in the answer where you last read this record (or the " \
+            "current task). If you have not read it, read it first. Never simply take the newest one."
+    elif exc.code == "unknown_id":
+        hint = "Use the ID of an existing record. To create one use do=new."
+    elif exc.code == "field_not_allowed":
+        hint = "Only a task has step, next and stop. For any other record use status, or add a note with do=log."
+    return KBError(exc.code, message, hint, **details)
+
+
+def write_changes(request: dict[str, Any], progress: dict[str, Any], current: str | None = None) -> dict[str, Any]:
     unknown = sorted(set(request) - WRITE_KEYS)
     if unknown:
+        short = " For one job with plain arguments start with do: {\"do\": \"log\", \"id\": \"TASK-0001\", \"log\": \"...\"}; do is " \
+            "log, update or new." if "changes" not in request else ""
         raise KBError("request_invalid", f"unknown request keys: {', '.join(unknown)}",
-                      f"Allowed keys: {', '.join(sorted(WRITE_KEYS))}.")
+                      f"Allowed keys: {', '.join(sorted(WRITE_KEYS))}.{short}")
     tools = store.tool_status()
     if tools["status"] != "ok":
         raise KBError("tools_unverified", f"tool identity is {tools['status']}", tools.get("hint", ""),
@@ -121,12 +264,16 @@ def _write(request: Any, progress: dict[str, Any]) -> dict[str, Any]:
             return repeated
     expected = request.get("expect_revision")
     if expected is not None and (type(expected) is not int or not 1 <= expected <= state.revision):
-        raise KBError("request_invalid", f"expect_revision must be a revision from 1 to {state.revision}",
-                      "Use the revision of the read or write result your change is based on.")
+        raise KBError("request_invalid", f"expect_revision {shown(expected)} is not a revision that this KB has had",
+                      "Give the number that revision had in the answer where you last read what you are replacing.")
     note = request.get("note")
     if note is not None and (not isinstance(note, str) or not note.strip() or utf8_len(note) > NOTE_LIMIT):
         raise KBError("request_invalid", f"note must be nonempty text of at most {NOTE_LIMIT} B")
     changes = request.get("changes")
+    if "changes" not in request:
+        raise KBError("request_invalid", "the request has neither do nor changes", "For one job with plain arguments: "
+                      "{\"do\": \"log\", \"id\": \"TASK-0001\", \"log\": \"...\"}; do is log, update or new. Otherwise: "
+                      "{\"changes\": [{\"log\": {\"id\": \"TASK-0001\", \"text\": \"...\"}}]}.")
     if isinstance(changes, str):
         raise KBError("request_invalid", "changes must be a JSON array, not a string",
                       'Send "changes": [...] as an array, without encoding it as quoted JSON.')
@@ -140,6 +287,9 @@ def _write(request: Any, progress: dict[str, Any]) -> dict[str, Any]:
                       "Put it beside changes, not inside a change: {\"changes\": [...], \"expect_revision\": N}. N is the "
                       "\"revision\" in the answer where you last read the value you are replacing. If you have not read "
                       "it, read it first ({\"ids\": [...]} for a record, {} for core). Never simply take the newest one.")
+    if current is not None and state.core.get("current_task") != current:
+        raise KBError("value_invalid", f"{shown(current)} is not the current task, so it cannot hand over to another one",
+                      "Leave current_task out to change only this task. The orientation (kb_read {}) names the current one.")
     at = store.utc_now()
     builder = Builder(state, actor, at, expected)
     builder.apply_all(changes)
@@ -234,6 +384,10 @@ def publish(state: store.State, builder: "Builder", progress: dict[str, Any]) ->
     clear_pending()
     result = {"ok": True, "outcome": "committed", "revision": builder.rev, "from_revision": state.revision,
               "changes": builder.echo}
+    # Who saw a record at this revision or later has missed nothing that this write did not do itself.
+    before = {row["id"]: row.get("updated_rev", 0) for row in state.records if row["id"] in builder.touched}
+    if before:
+        result["previous_revisions"] = before
     if builder.refs:
         result["ids"] = {name[1:]: rid for name, rid in builder.refs.items()}
     if builder.warnings:
@@ -424,14 +578,17 @@ class Builder:
         return self.by_id[rid]
 
     def fresh(self, row: dict[str, Any], index: int) -> dict[str, Any]:
-        """A replacing operation must be based on the target's current revision: refuse a stale view. The write that
-        last changed the record is named by its revision too: superseding another record by this one updates it
-        without an operation of its own."""
+        """A replacing operation must be based on the target's current values: refuse a stale view. A write that only
+        added log entries to the record replaced nothing, so it does not count. The write that last changed the record
+        is named by its revision too: superseding another record by this one updates it without an operation of its own."""
         if row["id"] not in self.created and self.expected is not None and row.get("updated_rev", 0) > self.expected:
+            later = [(entry, {op.get("op") for op in entry.get("ops", []) if op.get("id") == row["id"]})
+                     for entry in self.base.writes if entry["rev"] > self.expected]
+            later = [(entry, ops) for entry, ops in later if ops or entry["rev"] == row["updated_rev"]]
+            if later and all(ops == {"log"} for _, ops in later):
+                return row
             since = [{"rev": entry["rev"], "by": entry.get("by"), "note": entry.get("note")}
-                     for entry in self.base.writes if entry["rev"] > self.expected
-                     and (entry["rev"] == row["updated_rev"]
-                          or any(op.get("id") == row["id"] for op in entry.get("ops", [])))][-5:]
+                     for entry, ops in later if ops != {"log"}][-5:]
             raise KBError("stale_target", f"change {index}: {row['id']} changed at revision {row['updated_rev']}, after "
                           f"the revision {self.expected} this change is based on", "Nothing was written. Read the "
                           "record again and resend with the new revision.", change=index, id=row["id"],

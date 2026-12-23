@@ -139,6 +139,31 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(before_selection, selection.read_bytes())
         self.assertEqual(before, self.canonical())
 
+    async def test_the_short_form_has_plain_arguments_and_drops_none(self):
+        async with self.session() as session:
+            tool = next(t for t in (await session.list_tools()).tools if t.name == "kb_write")
+            self.assertFalse(tool.inputSchema["additionalProperties"])
+            types = {name: schema for name, schema in tool.inputSchema["properties"].items()}
+            self.assertEqual({name: schema["type"] for name, schema in types.items() if schema != {"type": "string"}},
+                             {"expect_revision": "integer", "preview": "boolean", "request": "object"})
+            created = await session.call_tool("kb_write", {"by": "MCP example", "do": "new", "kind": "task", "title": "Task",
+                "statement": '{"looks": "like JSON"}', "current_task": "new", "expect_revision": 1, "log": None, "stop": None})
+            self.assertFalse(created.isError, created)
+            updated = await session.call_tool("kb_write", {"by": "MCP example", "do": "update", "id": "TASK-0001",
+                "expect_revision": 2, "step": "[1, 2]", "status": "completed", "current_task": "none", "log": "Done"})
+            self.assertFalse(updated.isError, updated)
+            before = self.canonical()
+            for arguments, message in (({"do": "log", "id": "TASK-0001", "log": "x", "text": "y"}, "text"),
+                                       ({"do": "log", "id": "TASK-0001", "log": "x", "request": {"changes": []}}, "stands alone"),
+                                       ({"do": "log", "id": "TASK-0001", "log": ""}, "Leave log out"),
+                                       ({}, "do is log, update or new")):
+                refused = await session.call_tool("kb_write", {"by": "MCP example", **arguments})
+                self.assertTrue(refused.isError)
+                self.assertIn(message, refused.content[0].text)
+            self.assertEqual(before, self.canonical())
+            row = (await session.call_tool("kb_read", {"request": {"ids": ["TASK-0001"]}})).structuredContent["results"][0]
+        self.assertEqual([row[key] for key in ("statement", "step", "status")], ['{"looks": "like JSON"}', "[1, 2]", "completed"])
+
     async def test_invalid_requests_are_reported_as_errors_and_change_nothing(self):
         before = self.canonical()
         async with self.session() as session:

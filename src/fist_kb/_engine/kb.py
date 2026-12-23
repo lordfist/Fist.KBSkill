@@ -76,9 +76,11 @@ def admin(args: argparse.Namespace) -> dict[str, Any]:
                 return store.recover(apply=True)
         try:
             return store.recover()
-        except store.KBError as exc:
-            if exc.code == "v07_kb_requires_migration":
+        except (store.KBError, AttributeError) as exc:
+            if getattr(exc, "code", "") == "v07_kb_requires_migration":
                 raise  # An intact older layout, not a state to recover.
+            if isinstance(exc, AttributeError):
+                exc = store.KBError("invalid_state", "core.json must be an object")
             return {"ok": True, "staging_files": [path.name for path in store.staging_files()], "core_error": exc.payload(),
                     "next": "Inspection only; nothing was changed. core.json itself is damaged: the owner can restore the "
                             "whole KnowledgeBase folder from a backup."}
