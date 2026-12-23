@@ -318,7 +318,8 @@ def filtered(state: store.State, ids: list[str], request: dict[str, Any]) -> lis
 
 
 def summary(entry: dict[str, Any], ops: bool = False) -> dict[str, Any]:
-    result = {"rev": entry["rev"], "at": entry.get("at"), "by": entry.get("by"), "note": entry.get("note")}
+    result = {"rev": entry["rev"], "at": entry.get("at"), "by": entry.get("by"),
+              **({"confirmed_by": entry["confirmed_by"]} if "confirmed_by" in entry else {}), "note": entry.get("note")}
     if ops:
         result["ops"] = entry.get("ops", [])
         if entry.get("ids"):
@@ -432,27 +433,36 @@ def chunk_text(label: dict[str, Any], text: str, key: str, capacity: int) -> lis
 # ---------------------------------------------------------------------------------------------- search
 
 
-def token_terms(text: str) -> list[str]:
-    return [part for part in re.findall(r"[\w.-]+", text.casefold()) if len(part) > 1]
+def token_terms(text: str) -> tuple[list[str], list[str]]:
+    """The distinct terms a search uses, and the single letters and digits it leaves out."""
+    parts = dict.fromkeys(re.findall(r"[\w.-]+", text.casefold()))
+    return [part for part in parts if len(part) > 1], [part for part in parts if len(part) == 1 and part.isalnum()]
 
 
 def text_blob(value: Any) -> str:
     return value.casefold() if isinstance(value, str) else json.dumps(value, ensure_ascii=False).casefold()
 
 
-# One common inflection, longest first; the remaining form keeps at least four letters (from v07). Word boundaries are
+# One common inflection, longest first; the remaining stem keeps at least four letters (from v07). Word boundaries are
 # those of whole_word and word_start: _ and - separate words, so "importing" finds csv_import as "import" does.
 WORD_FORM_SUFFIXES = ("ings", "ions", "ing", "ion", "ies", "ied", "ed", "en", "es", "s")
+# What follows the stem, or its doubled last letter, in a form of the same word: inflections, also of words in -e, -y and
+# -ion, and the usual nouns for the act and the doer. Not -ement: "statement" is no form of "station" (stem "stat").
+WORD_FORM_ENDING = (r"(?:e|e?s|e?d|e?n|e?rs?|ors?|als?|ings?|ion(?:s|ed|ing|al)?|y|ying|ie[sd]|iers?|(?:ic)?ations?|"
+                    r"ments?)?(?![^\W_])")
 FULL_MATCH, WORD_START_MATCH, INSIDE_WORD_MATCH = 1.0, 2 / 3, 1 / 3
 
 
 @functools.lru_cache(maxsize=512)
-def word_form(term: str) -> re.Pattern[str] | None:
+def word_form(term: str) -> tuple[re.Pattern[str], re.Pattern[str]] | tuple[None, None]:
+    """Patterns for the forms of the term and for every word that starts with its stem, if it has a suffix to cut."""
     if term.isalpha():
         for suffix in WORD_FORM_SUFFIXES:
             if term.endswith(suffix) and len(term) - len(suffix) >= 4:
-                return re.compile(r"(?<![^\W_])" + re.escape(term[:-len(suffix)]) + r"[^\W\d_]*(?![^\W_])")
-    return None
+                stem = term[:-len(suffix)]
+                start = r"(?<![^\W_])" + stem
+                return re.compile(f"{start}{stem[-1]}?{WORD_FORM_ENDING}"), re.compile(start + r"[^\W\d_]*(?![^\W_])")
+    return None, None
 
 
 @functools.lru_cache(maxsize=512)
@@ -466,14 +476,14 @@ def word_start(term: str) -> re.Pattern[str]:
 
 
 def match_strength(term: str, text: str) -> float:
-    form = word_form(term)
-    if term not in text and not (form and form.search(text)):
+    form, stem = word_form(term)
+    if term not in text and not (stem and stem.search(text)):
         return 0.0
     if whole_word(term).search(text) or (form and form.search(text)):
         return FULL_MATCH
     if word_start(term).search(text):
         return WORD_START_MATCH
-    return INSIDE_WORD_MATCH
+    return INSIDE_WORD_MATCH  # Also a word that only shares the stem.
 
 
 def match_score(found: float, total: int, weighted: float) -> int:
@@ -510,7 +520,10 @@ def places(state: store.State, row: dict[str, Any], scope: str) -> list[tuple[st
 
 def search_mode(state: store.State, request: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     query = request["query"]
-    terms = list(dict.fromkeys(token_terms(query)))
+    terms, dropped = token_terms(query)
+    if not terms:
+        raise KBError("request_invalid", "the query has no searchable term: a term needs at least two letters or digits",
+                      "Add a longer word, or list records with {\"topic\": \"...\"} or {\"kinds\": [...]}.")
     weights = SCHEMA["search_weights"]
     candidates = state.members(request["topic"]) if "topic" in request else [row["id"] for row in state.records]
     scope = request.get("scope", "current")
@@ -549,7 +562,7 @@ def search_mode(state: store.State, request: dict[str, Any]) -> tuple[dict[str, 
                            len(hits)))
     # Equal scores keep the authored lead order of a route the query names (v07 route precedence), then ID order.
     named = [topic for topic in state.core.get("routes", {})
-             if terms and all(match_strength(term, topic.replace("_", " ")) == FULL_MATCH for term in terms)]
+             if all(match_strength(term, topic.replace("_", " ")) == FULL_MATCH for term in terms)]
     lead = {}
     for topic in named:
         for position, rid in enumerate(state.members(topic)):
@@ -567,7 +580,7 @@ def search_mode(state: store.State, request: dict[str, Any]) -> tuple[dict[str, 
             part["superseded_by"] = row["superseded_by"]
         parts.append(part)
     sources = [row for row in state.sources.get("sources", [])
-               if terms and all(match_strength(term, text_blob(row)) for term in terms)]
+               if all(match_strength(term, text_blob(row)) for term in terms)]
     parts.extend({"source": row, "note": SOURCE_NOTE} for row in sources[:5])
     evidence = []
     if "topic" not in request and not request.get("kinds"):
@@ -589,5 +602,6 @@ def search_mode(state: store.State, request: dict[str, Any]) -> tuple[dict[str, 
         meta["omitted_matches"] = len(scored) - limit
     if not scored:
         meta["searched"] = "current fields and log entries" + (" and history" if scope == "all" else "") + \
-            (f" of topic {request['topic']}" if "topic" in request else " of all records, and prepared evidence")
+            (f" of topic {request['topic']}" if "topic" in request else " of all records, and prepared evidence") + \
+            (f"; terms of one character are not searched: {', '.join(dropped[:10])}" if dropped else "")
     return meta, parts
