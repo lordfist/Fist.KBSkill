@@ -1561,10 +1561,8 @@ class RefusalHintTest(unittest.TestCase):
         self.assertIn("expect_revision belongs beside changes", hint)
         self.assertEqual(hint, self.refused(kb, {"set": {"id": "TASK-0001", "fields": {
             "title": "New", "next": "x", "status": "done", "expect_revision": 2}}}, "field_protected"))
-        for change in (first(hint, '{"status"'), first(hint, '{"set"')):
-            self.committed(kb, change)
-        row = kb.read({"ids": ["TASK-0001"]})["results"][0]
-        self.assertEqual((row["status"], row["title"], row["next"]), ("completed", "...", "..."))
+        self.assertIn("title, next stay in set, under fields, as a change of its own.", hint)
+        self.committed(kb, first(hint, '{"status"'))
         # Both sides of a replacement lead to the same operation; a kind without that status gets a link instead.
         for rid, field, value in (("DEC-0001", "superseded_by", "DEC-0002"), ("DEC-0002", "supersedes", ["DEC-0001"])):
             shown = first(self.refused(kb, {"set": {"id": rid, "fields": {field: value}}}, "field_protected"), "{")

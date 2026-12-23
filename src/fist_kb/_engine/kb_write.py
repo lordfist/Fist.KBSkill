@@ -673,9 +673,9 @@ class Builder:
             hint = f"Use the status operation instead: {json.dumps({'status': body})}." + \
                 (f" Statuses of {target['kind']}: {', '.join(statuses)}." if target else "")
         keys = [*(given["fields"] if isinstance(given.get("fields"), dict) else ()), *given]
-        rest = {key: "..." for key in keys if row and key in store.kind_fields(row["kind"])}
+        rest = [key for key in keys if row and key in store.kind_fields(row["kind"])]
         if rest:
-            hint += f" The other fields stay in a set of their own: {json.dumps({'set': {'id': own, 'fields': rest}})}."
+            hint += f" {', '.join(rest)} {'stay' if len(rest) > 1 else 'stays'} in set, under fields, as a change of its own."
         return beside_changes(keys) + hint
 
     # History -----------------------------------------------------------------------------------------
