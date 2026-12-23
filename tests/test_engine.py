@@ -257,6 +257,11 @@ class ReadsNeverFailTest(unittest.TestCase):
                 self.assertTrue(all("".join(chunks).endswith("n" * 3000) for chunks in entries.values()))
 
     @staticmethod
+    def tokens(part: dict) -> int:
+        """The engine's estimate: compact UTF-8 JSON bytes / 3, rounded up."""
+        return (len(json.dumps(part, ensure_ascii=False, separators=(",", ":")).encode()) + 2) // 3
+
+    @staticmethod
     def rebuilt(parts: list[dict]) -> dict:
         """One record from its split parts, the way a reader joins them."""
         record, texts, jsons = {}, {}, {}
@@ -282,13 +287,32 @@ class ReadsNeverFailTest(unittest.TestCase):
         for rid, title in (("FACT-0001", rows[0]["title"]), ("FACT-0002", long_title)):
             with self.subTest(rid=rid):
                 parts = kb.all_parts({"ids": [rid], "budget": 600})
-                self.assertTrue(all(len(json.dumps(part, ensure_ascii=False).encode()) <= 600 for part in parts))
+                self.assertTrue(all(self.tokens(part) < 150 for part in parts), "budget 600 less the page reserve")
                 record = self.rebuilt(parts)
                 stored = {**rows[0], "id": rid, "title": title}
                 stored.pop("created_rev")  # Reads never show it.
                 self.assertEqual(record, stored)
         for request in ({"kinds": ["observed_fact"]}, {"query": "naslov"}, {"topic": "one"}):
             self.assertTrue(kb.all_parts({**request, "budget": 600}))
+
+    def test_every_piece_of_a_long_entry_leads_to_its_date_and_writer(self):
+        kb = KB(self)
+        long_name = "Writer " + "č" * 140
+        kb.write({"changes": [new("observed_fact", "Fact", "s" * 1500, evidence="e" * 1500)], "by": "Writer"})
+        for by in ("Writer", long_name):
+            kb.write({"changes": [{"log": {"id": "FACT-0001", "text": by + "n" * 1200}},
+                                  {"set": {"id": "FACT-0001", "fields": {"evidence": by + "e" * 1500, "topics": ["one"]}}}],
+                      "by": by})
+        parts = kb.all_parts({"ids": ["FACT-0001"], "log": "all", "history": True, "budget": 600})
+        self.assertTrue(all(self.tokens(part) < 150 for part in parts))
+        for kind, number, by in (("log", 1, "Writer"), ("log", 2, long_name), ("history", 1, "Writer"), ("history", 2, long_name)):
+            with self.subTest(kind=kind, number=number):
+                rows = [part for part in parts if part.get(kind) == number]
+                chunks = [row for row in rows if "chunk" in row]
+                self.assertGreater(len(chunks), 1)
+                self.assertEqual("".join(row["text"] for row in chunks)[-1200:], ("n" if kind == "log" else "e") * 1200)
+                known = [row for row in rows if "at" in row and row.get("by") == by]
+                self.assertEqual(known, [rows[0]] if by == long_name else chunks, "a long name comes once, before the chunks")
 
     def test_a_quote_is_clipped_by_bytes_and_only_when_text_is_removed(self):
         kb = KB(self)
@@ -668,7 +692,7 @@ class OrientationAndFindTest(unittest.TestCase):
         kb.write({"changes": [new("task", f"Task {n}", "Synthetic") for n in range(1, 10)]
                   + [{"core": {"current_task": "TASK-0001"}}]})
         rows = kb.cli("admin", "export")["records"]
-        dates = ["2026-03-01T12:00:00+00:00", "2026-02-09T12:00:00+00:00", "2026-02-08T12:00:00+00:00", "2026-01-01",
+        dates = ["2026-03-01T12:00:00+00:00", "2026-02-09T12:00:00+00:00", "2026-02-08T14:00:00+02:00", "2026-01-01",
                  "2025-12-01T12:00:00Z", "2026-01-31T12:00:00+00:00", "last spring", None, "2025-01-01T00:00:00+00:00"]
         for row, date in zip(rows, dates):
             row.update(created_at="2020-01-01T00:00:00+00:00", updated_at=date)  # Creation never counts.
@@ -683,9 +707,12 @@ class OrientationAndFindTest(unittest.TestCase):
             "advice": "No update for 21 days or more: update, finish or cancel them. Ask the owner about those that wait "
                       "for the owner."}})
         self.assertNotIn("reminders", self.read_at(kb, "2025-12-01T12:00:00+00:00"), "a clock behind the dates is no error")
-        rows[0]["status"] = "completed"
+        self.assertNotIn("reminders", kb.cli("guest", "read", "{}")["result"], "a guest cannot act on them")
+        rows[0]["status"], rows[4]["status"], rows[2]["status"] = "completed", "active", "awaiting_owner"
         kb.import_records(rows)
         due = self.read_at(kb, now)
+        self.assertEqual(due["reminders"]["stale_tasks"]["advice"], "No update for 21 days or more: update, finish or cancel "
+                         "them.", "the task that waits for the owner is not among the three named")
         self.assertRegex(due["reminders"]["current_task"], "^TASK-0001 is completed: .*core.current_task .*null")
         self.assertEqual(due["results"][0], first["results"][0], "the content of the page is unchanged")
         meta = {key: value for key, value in due.items() if key != "results"}
@@ -803,6 +830,29 @@ class MigrationTest(unittest.TestCase):
         label = "imported core experiment: "
         logged = [entry["text"] for entry in export["journal"] if entry["type"] == "log" and entry["text"].startswith(label)]
         self.assertEqual([json.loads(text[len(label):]) for text in logged], [experiment])
+
+    def test_repeated_pins_labelled_notes_and_routes_of_the_same_name_survive(self):
+        kb = KB(self, init=False)
+        label = "imported note: "
+        notes = [{"note": label + "copied by hand", "observed_at": "2026-10-01"}, {"note": label + '{"a": 1}', "observed_at": "x"}]
+        records = [{"id": f"FACT-000{n}", "kind": "observed_fact", "status": "active", "statement": "x"} for n in (1, 2, 3)]
+        records[0]["notes"] = notes
+        one, two, three = ("FACT-0001", "FACT-0002", "FACT-0003")
+        routes = {"Ћирилица": [one, two], "Друга": [two, one], "Current Plan": [three, one], "current_plan": [two, three]}
+        core = {"kb_revision": 1, "pinned_record_ids": [two, one, two],
+                "routes": {name: {"record_ids": ids} for name, ids in routes.items()}}
+        old = v07_kb(kb.root.parent / "old6" / "KnowledgeBase", records, core, {"sources": []})
+        result = kb.cli("admin", "migrate-v07", "--from", str(old), "--by", "test")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["report"]["navigation_changes"]["route_renamed"],
+                         {"Ћирилица": "untitled", "Друга": "untitled_2", "Current Plan": "current_plan_2"})
+        export = kb.cli("admin", "export")
+        self.assertEqual({name: route["lead"] for name, route in export["core"]["routes"].items()},
+                         {"untitled": [one, two], "untitled_2": [two, one], "current_plan_2": [three, one],
+                          "current_plan": [two, three]})
+        self.assertEqual(export["core"]["pinned"], [two, one])
+        logged = [entry["text"] for entry in export["journal"] if entry["type"] == "log" and entry["id"] == one]
+        self.assertEqual([json.loads(text[len(label):]) for text in logged if text.startswith(label)], notes)
 
     def test_every_command_names_the_old_layout_instead_of_damage(self):
         kb = KB(self, init=False)
@@ -1051,6 +1101,7 @@ class DiagnosticRegressionTests(unittest.TestCase):
                         {"changes_since": True}, {"changes_since": False}, {"budget": True}):
             with self.subTest(request=request):
                 self.assertEqual(kb.read(request).get("error", {}).get("code"), "request_invalid")
+        self.assertEqual(len(kb.read({"ids": ["FACT-0001"], "log": False})["results"]), 1, "false asks for no log")
         change = {"log": {"id": "FACT-0001", "text": "x"}}
         self.assertEqual(kb.write({"changes": [change], "expect_revision": True})["error"]["code"], "request_invalid")
         restore = {"restore": {"id": "FACT-0001", "history": True}}
@@ -1234,13 +1285,16 @@ class OperationShapeHintTest(unittest.TestCase):
                  ({"log": {"id": "TASK-0001", "text": "x", "by": "Agent"}}, "operation_invalid", "by"),
                  ({"core": {"current_task": "TASK-0001", "preview": True}}, "operation_invalid", "preview"),
                  (new("observed_fact", "A", "a", request_id="r"), "field_not_allowed", "request_id"),
-                 ({"set": {"id": "TASK-0001", "fields": {"note": "why"}}}, "field_not_allowed", "note"),
+                 (new("owner_decision", "A", "a", note="why"), "field_not_allowed", "note"),
                  ({"status": {"id": "TASK-0001", "status": "completed", "by": "Agent"}}, "operation_invalid", "by")]
         for change, code, key in cases:
             with self.subTest(change=change):
                 error = kb.write({"changes": [change]})["error"]
                 self.assertEqual(error["code"], code)
                 self.assertRegex(error["hint"], key + r' belongs beside changes, .*\{"changes": \[\.\.\.\], "' + key + '": ')
+                self.assertNotIn("Did you mean", error["hint"], "note is no slip for quote")
+        unwrapped = {"id": "TASK-0001", "status": "completed", "by": "TASK-0002"}
+        self.assertNotIn("beside changes", kb.write({"changes": [unwrapped]})["error"]["hint"], "by belongs to status")
         self.assertEqual(kb.state_bytes(), before)
 
 
@@ -1386,7 +1440,7 @@ class RefusalHintTest(unittest.TestCase):
         result = kb.write({"changes": [change]})
         self.assertEqual((result["outcome"], result["error"]["code"]), ("not_written", code), result)
         self.assertEqual(kb.state_bytes(), before)
-        return result["error"]["hint"]
+        return result["error"].get("hint", "")
 
     def committed(self, kb: KB, change: dict) -> dict:
         result = kb.write({"changes": [change]})
@@ -1479,6 +1533,61 @@ class RefusalHintTest(unittest.TestCase):
         self.committed(kb, new("observed_fact", "A", "a", sources=["SRC-0001"]))
         self.assertEqual(kb.read({"ids": ["SRC-0001"]})["results"][0]["source"]["size_bytes"], {"any": "object"})
 
+    def test_a_list_is_suggested_only_when_every_item_fits(self):
+        kb = KB(self)
+        kb.write({"changes": [new("open_question", "Question", "Synthetic")]})
+        for field, value, suggested in (
+                ("topics", "release, ci", ["release", "ci"]), ("topics", "Release Plan", None), ("topics", "t" * 41, None),
+                ("related", "DEC-0001; $new", ["DEC-0001", "$new"]), ("related", "see DEC-0001 for this", None),
+                ("sources", "SRC-0001", ["SRC-0001"]), ("sources", "https://example.org/a,b", None), ("related", 5, None),
+                ("options", "Keep it, or [drop] it", ["Keep it, or [drop] it"])):
+            for change, name in (({"set": {"id": "Q-0001", "fields": {field: value}}}, field),
+                                 ({"add": {"id": "Q-0001", "field": field, "items": value}}, "items")):
+                with self.subTest(field=field, value=value, name=name):
+                    hint = self.refused(kb, change, "value_invalid" if name == field else "operation_invalid")
+                    if suggested:
+                        self.assertEqual(json.loads("{" + hint.split(": ", 1)[1] + "}"), {name: suggested})
+                    else:
+                        self.assertRegex(hint, f"^{name} takes a list of ")
+                    self.assertEqual('{"source": {' in hint, field == "sources" and not suggested)
+
+    def test_the_status_hint_fits_the_kind_and_loses_nothing(self):
+        kb = KB(self)
+        kb.write({"changes": [*[new("task", f"Task {n}", "Synthetic") for n in (1, 2)],
+                              *[new("owner_decision", f"Decision {n}", "Synthetic") for n in (1, 2)]]})
+        first = lambda text, start: json.JSONDecoder().raw_decode(text[text.index(start):])[0]
+        hint = self.refused(kb, {"set": {"id": "TASK-0001", "expect_revision": 2, "status": "done",
+                                         "fields": {"title": "New", "next": "x"}}}, "operation_invalid")
+        self.assertIn("expect_revision belongs beside changes", hint)
+        self.assertEqual(hint, self.refused(kb, {"set": {"id": "TASK-0001", "fields": {
+            "title": "New", "next": "x", "status": "done", "expect_revision": 2}}}, "field_protected"))
+        self.assertIn("title, next stay in set, under fields, as a change of its own.", hint)
+        self.committed(kb, first(hint, '{"status"'))
+        # Both sides of a replacement lead to the same operation; a kind without that status gets a link instead.
+        for rid, field, value in (("DEC-0001", "superseded_by", "DEC-0002"), ("DEC-0002", "supersedes", ["DEC-0001"])):
+            shown = first(self.refused(kb, {"set": {"id": rid, "fields": {field: value}}}, "field_protected"), "{")
+            self.assertEqual(shown, {"status": {"id": "DEC-0001", "status": "superseded", "by": "DEC-0002"}})
+        for field, value in (("superseded_by", "TASK-0002"), ("supersedes", ["TASK-0002"])):
+            hint = self.refused(kb, {"set": {"id": "TASK-0001", "fields": {field: value}}}, "field_protected")
+            self.assertRegex(hint, "^task has no status superseded.*Statuses of task: active, ")
+            self.assertEqual(first(hint, "{"), {"add": {"id": "TASK-0001", "field": "related", "items": ["TASK-0002"]}})
+        for change in (shown, first(hint, "{")):
+            self.committed(kb, change)
+
+    def test_a_value_of_an_odd_type_is_a_refusal_not_a_failure(self):
+        kb = KB(self)
+        (kb.root / "a.txt").write_text("a", encoding="utf-8")
+        kb.write({"changes": [new("task", "Task", "Synthetic"),
+                              {"source": {"locator": {"type": "file", "path": str(kb.root / "a.txt")}}}]})
+        revise = {"revises": "SRC-0001", "reason": "r", "record_ids": ["TASK-0001"], "history_unavailable_reason": "x"}
+        for change in ({"core": {"remove_route": ["x"]}}, {"add": {"id": "TASK-0001", "field": "topics", "items": [["x"]]}},
+                       {"set": {"id": "TASK-0001", "fields": {"resolution": {"note": "n", "ids": [{"a": 1}]}}}},
+                       {"source": {**revise, "revises": ["x"]}}, {"source": {**revise, "record_ids": [["x"]]}}):
+            with self.subTest(change=change):
+                self.refused(kb, change, "value_invalid")
+        for request in ({"changes_since": None}, {"query": "task", "scope": []}):
+            self.assertEqual(kb.read(request)["error"]["code"], "request_invalid")
+
     def test_a_missing_revision_is_explained_without_naming_the_current_one(self):
         kb = KB(self)
         kb.write({"changes": [new("task", "Task", "Synthetic")]})
@@ -1488,10 +1597,11 @@ class RefusalHintTest(unittest.TestCase):
         self.assertIn("read it first", error["hint"])
         self.assertNotRegex(json.dumps(error), r"\d")
 
-    def test_hints_never_repeat_a_large_value(self):
+    def test_refusals_never_repeat_a_large_value(self):
         kb = KB(self)
         kb.write({"changes": [new("task", "Task", "Synthetic")]})
         large = "PRIVATE" * 2000
+        in_set = lambda **fields: {"set": {"id": "TASK-0001", "fields": fields}}
         for change, code in ((new(large, "A", "a"), "kind_invalid"),
                              (new("observed_fact", "A", "a", origin=large), "value_invalid"),
                              (new("observed_fact", "A", "a", origin={"type": large}), "value_invalid"),
@@ -1501,10 +1611,29 @@ class RefusalHintTest(unittest.TestCase):
                              ({"set": {"id": large, "status": "completed"}}, "operation_invalid"),
                              ({"status": {"id": "TASK-0001", "status": large}}, "status_not_allowed"),
                              ({"log": {}, large: "x"}, "operation_invalid"),
+                             (in_set(related=[large]), "value_invalid"), (in_set(topics=[large]), "value_invalid"),
+                             (in_set(resolution={"note": "n", "ids": [large]}), "value_invalid"),
+                             (in_set(**{large: "x"}), "field_not_allowed"),
+                             ({"log": {"id": large, "text": "x"}}, "unknown_id"),
+                             ({"log": {"id": "$" + large, "text": "x"}}, "unknown_ref"),
+                             ({"log": {"id": "TASK-0001", "text": "x", large: "x"}}, "operation_invalid"),
+                             ({"add": {"id": "TASK-0001", "field": large, "items": ["x"]}}, "field_not_allowed"),
+                             ({"remove": {"id": "TASK-0001", "field": "topics", "items": [large]}}, "no_change"),
+                             ({"restore": {"id": "TASK-0001", "history": large}}, "history_unknown"),
+                             ({"core": {"remove_route": large}}, "value_invalid"),
+                             ({"core": {"current_task": large}}, "unknown_id"),
+                             ({"source": {"revises": large, "reason": "r", "record_ids": ["TASK-0001"]}}, "unknown_id"),
+                             ({"source": {"locator": {"type": "file", "path": str(kb.root / large)}}}, "value_invalid"),
                              ({"log": {"id": "TASK-0001", "text": large}}, "field_too_large")):
             with self.subTest(code=code):
-                self.assertNotIn("PRIVATE", self.refused(kb, change, code))
-                self.assertLess(len(json.dumps(kb.write({"changes": [change]})).encode()), 1024)
+                result = kb.write({"changes": [change]})
+                self.assertEqual((result["outcome"], result["error"]["code"]), ("not_written", code), result)
+                self.assertNotIn("PRIVATE", result["error"].get("hint", ""))
+                self.assertLess(len(json.dumps(result).encode()), 1024)
+        for result in (kb.write({"changes": [{"log": {"id": "TASK-0001", "text": "x"}}], large: "x"}),
+                       kb.write({"confirm": "P1", large: "x"}), kb.read({large: "x"}), kb.read({"kinds": [large]})):
+            self.assertEqual(result["error"]["code"], "request_invalid")
+            self.assertLess(len(json.dumps(result).encode()), 1024)
 
 
 class ContractTest(unittest.TestCase):

@@ -17,7 +17,7 @@ import re
 from typing import Any
 
 from . import kb_store as store
-from .kb_store import KBError, KINDS, LIMITS, SCHEMA, estimate_tokens, utf8_len
+from .kb_store import KBError, KINDS, LIMITS, SCHEMA, estimate_tokens, shown, shown_names, utf8_len
 
 READ_KEYS = {"ids", "fields", "log", "history", "topic", "query", "scope", "kinds", "status", "changes_since",
              "request", "limit", "budget", "continue"}
@@ -92,7 +92,7 @@ def check_request(request: dict[str, Any]) -> None:
     """Refuse a malformed request. Numbers are checked with type(): in Python true and false are also ints."""
     unknown = sorted(set(request) - READ_KEYS)
     if unknown:
-        raise KBError("request_invalid", f"unknown read keys: {', '.join(unknown)}",
+        raise KBError("request_invalid", f"unknown read keys: {shown_names(unknown)}",
                       f"Allowed keys: {', '.join(sorted(READ_KEYS - {'continue'}))}.")
     for key in ("ids", "fields", "kinds", "status"):
         if key in request and (not isinstance(request[key], list) or not request[key]
@@ -109,21 +109,21 @@ def check_request(request: dict[str, Any]) -> None:
     if type(limit) is not int or not 1 <= limit <= MAX_LIMIT:
         raise KBError("request_invalid", f"limit must be an integer from 1 to {MAX_LIMIT}")
     log = request.get("log")
-    if log is not None and not (log == "all" or (type(log) is int and log >= 0) or (
+    if log is not None and log is not False and not (log == "all" or (type(log) is int and log >= 0) or (
             isinstance(log, dict) and set(log) <= {"from", "to"} and all(type(v) is int for v in log.values()))):
         raise KBError("request_invalid", "log is a count of newest entries, \"all\" or {\"from\": n, \"to\": m}")
     history = request.get("history")
     if history is not None and not isinstance(history, bool) and not (
             isinstance(history, list) and all(isinstance(item, str) for item in history)):
         raise KBError("request_invalid", "history is true or a list of field names")
-    if request.get("scope", "current") not in {"current", "all"}:
+    if request.get("scope", "current") not in ("current", "all"):
         raise KBError("request_invalid", "scope is \"current\" (fields and log) or \"all\" (also history)")
     since = request.get("changes_since")
-    if since is not None and (type(since) is not int or since < 0):
+    if "changes_since" in request and (type(since) is not int or since < 0):
         raise KBError("request_invalid", "changes_since is a revision number")
     for kind in request.get("kinds", []):
         if kind not in KINDS:
-            raise KBError("request_invalid", f"unknown kind {kind!r}", f"Kinds: {', '.join(KINDS)}.")
+            raise KBError("request_invalid", f"unknown kind {shown(kind)}", f"Kinds: {', '.join(KINDS)}.")
 
 
 def encode_token(request: dict[str, Any], offset: int, revision: int) -> str:
@@ -206,7 +206,7 @@ def reminders(state: store.State) -> dict[str, Any]:
              and (days := idle_days(row, now)) >= STALE_DAYS]
     if stale:
         stale.sort(key=lambda item: -item[0])
-        waiting = any(row["status"] == "awaiting_owner" for _, row in stale)
+        waiting = any(row["status"] == "awaiting_owner" for _, row in stale[:STALE_SHOWN])
         result["stale_tasks"] = {
             "count": len(stale),
             "oldest": [{"id": row["id"], "days": days, **({"waiting_for": "owner"} if row["status"] == "awaiting_owner"
@@ -413,11 +413,19 @@ def split_part(part: dict[str, Any], capacity: int) -> list[dict[str, Any]]:
             pieces.extend(split_part({"id": part["id"], "field": key, "value": value}, capacity))
         return pieces
     label = {key: part[key] for key in ("id", "field", "log", "history") if key in part}
+    head = []
+    if "log" in part or "history" in part:
+        # Every chunk says when the entry was written and by whom; a name too long to repeat comes once, before them.
+        whole = {**label, "at": part["at"], "by": part.get("by")}
+        if estimate_tokens(whole) <= capacity // 3:
+            label = whole
+        else:
+            head = [{**whole, "split": True}]
     if "log" in part and "origin" in part:
-        return chunk_text(label, json.dumps(part, ensure_ascii=False), "json", capacity)
+        return head + chunk_text(label, json.dumps(part, ensure_ascii=False), "json", capacity)
     text_key = next((key for key in ("text", "value") if isinstance(part.get(key), str)), None)
     text = part[text_key] if text_key else json.dumps(part, ensure_ascii=False)
-    return chunk_text(label, text, "text" if text_key else "json", capacity)
+    return head + chunk_text(label, text, "text" if text_key else "json", capacity)
 
 
 def chunk_text(label: dict[str, Any], text: str, key: str, capacity: int) -> list[dict[str, Any]]:

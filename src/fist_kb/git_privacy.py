@@ -9,10 +9,12 @@ import shutil
 import subprocess
 from typing import Any
 
+from .initialize import STATE_FILES
 from .process import run_captured
 
 GIT_TIMEOUT = 60
 NOTE_TIMEOUT = 5  # For a call made only to give advice.
+GIT_LOCATION = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX"}
 
 
 class GitPrivacy:
@@ -38,24 +40,26 @@ class GitPrivacy:
         self.exclude = Path(target)
 
     def git(self, *args: str) -> subprocess.CompletedProcess[str]:
-        """Bounded, and without the caller's stdin: for the MCP server that is its protocol pipe."""
+        """Bounded, for the repository found on disk whatever the caller's environment names, and without the caller's
+        stdin: for the MCP server that is its protocol pipe."""
+        env = {name: value for name, value in os.environ.items() if name.upper() not in GIT_LOCATION}
         try:
-            return run_captured(["git", *args], env=None, timeout=self.timeout)
+            return run_captured(["git", *args], env=env, timeout=self.timeout)
         except subprocess.TimeoutExpired as error:
             raise ValueError("Git did not answer in time, so its exclusions could not be checked.") from error
 
     def tracked(self, path: Path) -> bool:
         return self.listed(path)
 
-    def would_add(self, path: Path) -> bool:
-        """True for a file that `git add` would pick up: in this work tree, not ignored and not yet tracked."""
-        return self.listed(path, "--others", "--exclude-standard")
+    def would_add(self, *paths: Path) -> bool:
+        """True if `git add` would pick up any of these files: in this work tree, not ignored and not yet tracked."""
+        return self.listed(*paths, options=("--others", "--exclude-standard"))
 
-    def listed(self, path: Path, *options: str) -> bool:
+    def listed(self, *paths: Path, options: tuple[str, ...] = ()) -> bool:
         if self.root is None:
             return False
         run = self.git("--literal-pathspecs", "-C", str(self.root), "ls-files", "-z", *options, "--",
-                       path.relative_to(self.root).as_posix())
+                       *(path.relative_to(self.root).as_posix() for path in paths))
         run.check_returncode()
         return bool(run.stdout)
 
@@ -142,13 +146,13 @@ def git_note(project: Path, store: Path, selection: Path) -> dict[str, Any]:
     """
     lines: dict[str, list[str]] = {}
     try:
-        targets = [(selection, selection, False)]
+        targets = [([selection], selection, False)]
         if not store_sharing(project):
-            targets.append((store / "core.json", store, True))
+            targets.append(([store / name for name in STATE_FILES], store, True))
         trees = {folder: GitPrivacy(folder, timeout=NOTE_TIMEOUT) for folder in {path.parent for _, path, _ in targets}}
-        for file, path, directory in targets:
+        for files, path, directory in targets:
             git = trees[path.parent]
-            if git.would_add(file):
+            if git.would_add(*files):
                 lines.setdefault(str(git.exclude), []).append(git.pattern(path, directory))
     except Exception:  # Advice only, whatever went wrong.
         return {}

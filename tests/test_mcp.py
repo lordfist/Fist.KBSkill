@@ -139,6 +139,17 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(before_selection, selection.read_bytes())
         self.assertEqual(before, self.canonical())
 
+    async def test_a_fixed_kb_that_was_moved_is_named_as_such(self):
+        bound = str(self.project.resolve())
+        self.project = self.project.rename(self.area / "Moved")
+        self.kb = self.project / "KnowledgeBase"
+        async with self.session() as session:
+            status = await session.call_tool("kb_status", {})
+        self.assertTrue(status.isError)
+        state = status.structuredContent
+        self.assertEqual((state["binding_mode"], state["code"], state["bound_root"]), ("fixed", "kb_bound_elsewhere", bound))
+        self.assertIn("owner must decide", state["next"])
+
     async def test_the_short_form_has_plain_arguments_and_drops_none(self):
         async with self.session() as session:
             tool = next(t for t in (await session.list_tools()).tools if t.name == "kb_write")

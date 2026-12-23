@@ -19,7 +19,8 @@ from typing import Any
 
 from . import kb_store as store
 from . import source_versions
-from .kb_store import KBError, KINDS, LIMITS, CORE_LIMITS, FIELD_TYPES, SCHEMA, AUTOMATIC_FIELDS, utf8_len
+from .kb_store import KBError, KINDS, LIMITS, CORE_LIMITS, FIELD_TYPES, SCHEMA, AUTOMATIC_FIELDS, shown, shown_names, \
+    utf8_len
 
 WRITE_KEYS = {"changes", "note", "by", "expect_revision", "preview", "confirm", "request_id"}
 OPS = ("new", "set", "log", "add", "remove", "status", "restore", "core", "source")
@@ -55,6 +56,12 @@ LIKELY = {
 KIND_MEANS = {"observed_fact": "something seen or checked", "inference": "a conclusion drawn from other knowledge",
               "recommendation": "advice for later work", "assumption": "taken as true without a check",
               "owner_decision": "the owner decided it"}
+LIST_TAKES = {
+    "topics": f"names of lowercase letters, digits, _ . - (at most {LIMITS['topic_name']} characters each)",
+    "ids": "record IDs such as DEC-0001, or \"$name\" for a record created in this call",
+    "source_ids": "source IDs such as SRC-0001. A file or URL needs a source operation first: {\"source\": {\"ref\": \"s\", "
+                  "\"locator\": {\"type\": \"url\", \"url\": \"...\"}}}; then cite it as \"$s\"",
+    "text_list": "texts, one for each option"}
 ORIGIN_KEYS = {"type", "by", "at", "channel", "reason"}
 # The short form: {"do": WORD, ...}, one job for one record, every argument a plain value. short_form() turns it into
 # changes before anything else happens, so every rule for changes holds for it too.
@@ -241,7 +248,7 @@ def write_changes(request: dict[str, Any], progress: dict[str, Any], current: st
     if unknown:
         short = " For one job with plain arguments start with do: {\"do\": \"log\", \"id\": \"TASK-0001\", \"log\": \"...\"}; do is " \
             "log, update or new." if "changes" not in request else ""
-        raise KBError("request_invalid", f"unknown request keys: {', '.join(unknown)}",
+        raise KBError("request_invalid", f"unknown request keys: {shown_names(unknown)}",
                       f"Allowed keys: {', '.join(sorted(WRITE_KEYS))}.{short}")
     tools = store.tool_status()
     if tools["status"] != "ok":
@@ -320,12 +327,6 @@ def repeat_of(state: store.State, request_id: str, digest: str) -> dict[str, Any
 # ------------------------------------------------------------------------------------------------ hints
 
 
-def shown(value: Any) -> str:
-    """A caller's value for a message: whole when short, never a large or private payload."""
-    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-    return repr(text[:80]) + " (truncated)" if len(text) > 80 else repr(value)
-
-
 def likely(table: str, word: Any, allowed: Any) -> list[str]:
     """The allowed values a common word or a misspelling may stand for; empty when none is clear."""
     if not isinstance(word, str) or len(word) > 40:
@@ -353,12 +354,24 @@ def beside_changes(keys: Any) -> str:
 
 
 def list_form(name: str, value: Any, field: str) -> str:
-    """Show a single text as the list the field needs."""
-    if not isinstance(value, str):
+    """For a value that is no list: show it as one if every item fits the field, else say what the field takes."""
+    if isinstance(value, list):
         return ""
-    items = [value] if field == "options" else re.findall(r"[^\s,;\[\]\"']+", value)
-    items = items if items and len(value) <= 80 else ["..."]
-    return f"Write a list, also for a single item: {json.dumps(name)}: {json.dumps(items, ensure_ascii=False)}"
+    kind = FIELD_TYPES[field]
+
+    def fits(item: str) -> bool:
+        if kind == "text_list":
+            return bool(item.strip())
+        if kind == "topics":
+            return bool(store.TOPIC_RE.fullmatch(item)) and len(item) <= LIMITS["topic_name"]
+        return bool(REF_RE.fullmatch(item)) or (bool(store.SOURCE_ID_RE.fullmatch(item)) if kind == "source_ids" else
+                                                store.is_record_id(item))
+
+    text = value if isinstance(value, str) and utf8_len(value) <= 200 else ""
+    items = [text] if kind == "text_list" else [item for item in re.split(r"[\s,;\[\]\"']+", text) if item]
+    if items and all(fits(item) for item in items):
+        return f"Write a list, also for a single item: {json.dumps(name)}: {json.dumps(items, ensure_ascii=False)}"
+    return f"{name} takes a list of {LIST_TAKES[kind]}."
 
 
 def operation_hint(change: Any) -> str:
@@ -428,7 +441,7 @@ def confirm_preview(state: store.State, request: dict[str, Any], actor: str, pro
     preview_id = request["confirm"]
     extra = sorted(set(request) - {"confirm", "by"})
     if extra:
-        raise KBError("request_invalid", f"confirm takes no other keys: {', '.join(extra)}",
+        raise KBError("request_invalid", f"confirm takes no other keys: {shown_names(extra)}",
                       "Send only {\"confirm\": PREVIEW_ID}; the previewed changes are stored.")
     valid_id = isinstance(preview_id, str) and PREVIEW_RE.fullmatch(preview_id)
     path = store.PENDING_DIR / f"{preview_id}.json" if valid_id else None
@@ -555,7 +568,7 @@ class Builder:
     def rid(self, value: Any, index: int) -> Any:
         if isinstance(value, str) and value.startswith("$"):
             if value not in self.refs:
-                raise KBError("unknown_ref", f"change {index}: {value} is not defined by a new or source operation "
+                raise KBError("unknown_ref", f"change {index}: {shown_names([value])} is not defined by a new or source operation "
                               "in this call", "Give the new record \"ref\": \"name\" and refer to it as \"$name\".",
                               change=index)
             return self.refs[value]
@@ -572,9 +585,9 @@ class Builder:
         rid = self.rid(value, index)
         if not isinstance(rid, str) or rid not in self.by_id:
             known = [item for item in self.by_id if isinstance(rid, str) and item.split("-")[0] == rid.split("-")[0]]
-            raise KBError("unknown_id", f"change {index}: no record {rid!r} in this KB (revision {self.base.revision})",
+            raise KBError("unknown_id", f"change {index}: no record {shown(rid)} in this KB (revision {self.base.revision})",
                           "Use an existing ID, or a $ref to a record created earlier in this call.",
-                          change=index, nearest=difflib.get_close_matches(str(rid), known, n=3, cutoff=0.5))
+                          change=index, nearest=difflib.get_close_matches(str(rid)[:80], known, n=3, cutoff=0.5))
         return self.by_id[rid]
 
     def fresh(self, row: dict[str, Any], index: int) -> dict[str, Any]:
@@ -611,8 +624,8 @@ class Builder:
             hint = beside_changes([field]) + (f"Did you mean {' or '.join(close)}? " if close else "") + \
                 f"{kind} fields: {', '.join(allowed)}. Put dated or other detail in a log entry " \
                 "({\"log\": {\"id\": ..., \"text\": ...}}) or in a new linked record."
-            raise KBError("field_not_allowed", f"change {index}: {kind} has no field {field!r}", hint,
-                          change=index, field=field)
+            raise KBError("field_not_allowed", f"change {index}: {kind} has no field {shown(field)}", hint,
+                          change=index, field=shown_names([field]))
         errors, over = store.field_problems(field, value, self.known, kind=kind)
         if errors:
             problem, hint = errors[0], list_form(field, value, field) if field in SCHEMA["list_fields"] else ""
@@ -635,21 +648,35 @@ class Builder:
                 hint = "Split the list, or link a record that groups the items."
             raise KBError("field_too_large", f"change {index}: {over[0]}", hint, change=index, field=field)
 
-    def status_hint(self, rid: Any, field: str, value: Any) -> str:
-        """The status operation for what was tried as a field, with the ID as the caller gave it."""
-        row = self.by_id.get(self.refs.get(rid, rid)) if isinstance(rid, str) else None
-        statuses = KINDS[row["kind"]]["statuses"] if row else []
-        body = {"id": rid if row else "ID"}
+    def status_hint(self, given: dict[str, Any], field: str, value: Any) -> str:
+        """The status operation for what a set tried as a field, with the IDs as the caller gave them, and where the
+        rest of that set belongs, so that following the hint loses nothing."""
+        def find(rid: Any) -> dict[str, Any] | None:
+            return self.by_id.get(self.refs.get(rid, rid)) if isinstance(rid, str) else None
+
+        row, other = find(given.get("id")), value[0] if isinstance(value, list) and value else value
+        own, other = given["id"] if row else "ID", other if field != "status" and find(other) else None
+        target, newer = row, other or "NEWER_ID"  # The record whose status changes, and the one that replaces it.
+        body = {"id": own}
         if field == "supersedes":
-            body = {"id": "OLDER_ID", "status": "superseded", "by": body["id"]}
+            target, newer, body = find(other) or row, own, {"id": other or "OLDER_ID"}
+        statuses = KINDS[target["kind"]]["statuses"] if target else []
+        if field != "status" and target and "superseded" not in statuses:
+            link = {"add": {"id": own, "field": "related", "items": [other or "OTHER_ID"]}}
+            hint = f"{target['kind']} has no status superseded. Link the records instead: {json.dumps(link)}, and end the " \
+                f"older one with the status operation. Statuses of {target['kind']}: {', '.join(statuses)}."
         else:
-            named = ["superseded"] if field == "superseded_by" else [value]
-            named = [item for item in named if item in statuses] or likely("status", value, statuses)
+            named = ["superseded"] if field != "status" else [value] if value in statuses else likely("status", value, statuses)
             body["status"] = named[0] if len(named) == 1 else "STATUS"
             if body["status"] == "superseded":
-                body["by"] = "NEWER_ID"
-        return f"Use the status operation instead: {json.dumps({'status': body})}." + \
-            (f" Statuses of {row['kind']}: {', '.join(statuses)}." if row else "")
+                body["by"] = newer
+            hint = f"Use the status operation instead: {json.dumps({'status': body})}." + \
+                (f" Statuses of {target['kind']}: {', '.join(statuses)}." if target else "")
+        keys = [*(given["fields"] if isinstance(given.get("fields"), dict) else ()), *given]
+        rest = [key for key in keys if row and key in store.kind_fields(row["kind"])]
+        if rest:
+            hint += f" {', '.join(rest)} {'stay' if len(rest) > 1 else 'stays'} in set, under fields, as a change of its own."
+        return beside_changes(keys) + hint
 
     # History -----------------------------------------------------------------------------------------
 
@@ -701,10 +728,10 @@ class Builder:
         extra = sorted(set(body) - allowed - {"_id"})
         missing = sorted(required - set(body))
         if extra or missing:
-            problem = f"unknown keys {', '.join(extra)}" if extra else f"missing {', '.join(missing)}"
+            problem = f"unknown keys {shown_names(extra)}" if extra else f"missing {', '.join(missing)}"
             hint = beside_changes(extra) + f"{verb} takes: {', '.join(sorted(allowed))}."
             if verb == "set" and "status" in extra:
-                hint = self.status_hint(body.get("id"), "status", body["status"])
+                hint = self.status_hint(body, "status", body["status"])
             raise KBError("operation_invalid", f"change {index}: {verb} has {problem}", hint, change=index)
 
     def op_new(self, body: dict[str, Any], index: int) -> None:
@@ -751,7 +778,7 @@ class Builder:
         for field, value in fields.items():
             if field in {"status", "superseded_by", "supersedes"} and value is not None:
                 raise KBError("field_protected", f"change {index}: {field} cannot be written directly",
-                              self.status_hint(body["id"], field, value), change=index)
+                              self.status_hint(body, field, value), change=index)
             echo = self.replace_field(row, field, self.resolve(field, value, index), index, "set")
             self.echo.append(echo)
             if not echo.get("unchanged"):
@@ -785,11 +812,14 @@ class Builder:
         field, items = body["field"], body["items"]
         if field not in SCHEMA["list_fields"] or field not in store.kind_fields(row["kind"]):
             lists = [name for name in SCHEMA["list_fields"] if name in store.kind_fields(row["kind"])]
-            raise KBError("field_not_allowed", f"change {index}: {field!r} is not a list field of {row['kind']}",
+            raise KBError("field_not_allowed", f"change {index}: {shown(field)} is not a list field of {row['kind']}",
                           f"List fields: {', '.join(lists)}. Use set for other fields.", change=index)
         if not isinstance(items, list) or not items:
             raise KBError("operation_invalid", f"change {index}: items must be a nonempty list",
                           list_form("items", items, field), change=index)
+        if any(not isinstance(item, str) for item in items):
+            raise KBError("value_invalid", f"change {index}: items must be a list of texts",
+                          f"items takes a list of {LIST_TAKES[FIELD_TYPES[field]]}.", change=index, field=field)
         items = self.resolve(field, items, index)
         current = list(row.get(field, []))
         if remove:
@@ -802,7 +832,7 @@ class Builder:
         echo.pop("stored", None)
         echo.update({"items": [item for item in items if item not in skipped], "count": len(new)})
         if skipped:
-            echo["skipped"] = skipped
+            echo["skipped"] = [item if len(item) <= 80 else shown(item) for item in skipped]
         self.echo.append(echo)
         if not echo.get("unchanged"):
             self.ops.append({"op": verb, "id": row["id"], "field": field})
@@ -871,12 +901,12 @@ class Builder:
         entries = [item for item in self.journal if item.get("type") == "history" and item.get("id") == row["id"]
                    and type(number) is int and item.get("n") == number]
         if not entries:
-            raise KBError("history_unknown", f"change {index}: {row['id']} has no history entry {number!r}",
+            raise KBError("history_unknown", f"change {index}: {row['id']} has no history entry {shown(number)}",
                           "Read the record with \"history\": true to see its entries.", change=index)
         entry = entries[0]
         field = body.get("field", entry["field"])
         if field != entry["field"]:
-            raise KBError("operation_invalid", f"change {index}: history {number} holds {entry['field']}, not {field}",
+            raise KBError("operation_invalid", f"change {index}: history {number} holds {entry['field']}, not {shown_names([field])}",
                           change=index)
         if field in {"status", "superseded_by"}:
             raise KBError("field_protected", f"change {index}: restore a status with the status operation",
@@ -948,8 +978,8 @@ class Builder:
             self.core_set("guest_reads", value, index)
         elif key == "remove_route":
             routes = dict(core.get("routes", {}))
-            if value not in routes:
-                raise KBError("value_invalid", f"change {index}: no route {value!r}", change=index)
+            if not isinstance(value, str) or value not in routes:
+                raise KBError("value_invalid", f"change {index}: no route {shown(value)}", change=index)
             del routes[value]
             self.core_set("routes", routes, index, label=f"routes.{value}")
         else:
@@ -991,7 +1021,8 @@ class Builder:
                 raise KBError("value_invalid", f"change {index}: a source must be inside the bound root and outside "
                               "KnowledgeBase", change=index)
             if not resolved.is_file():
-                raise KBError("value_invalid", f"change {index}: no file at {locator['path']}", change=index)
+                raise KBError("value_invalid", f"change {index}: no file at {shown_names([str(path)])}",
+                              change=index)
             digest, size = store.sha256_file(resolved), resolved.stat().st_size
             if body.get("sha256") and str(body["sha256"]).upper() != digest:
                 raise KBError("value_invalid", f"change {index}: the file's SHA-256 is {digest}, not the one given",
@@ -1035,16 +1066,18 @@ class Builder:
         self.keys(body, index, "source", {"ref", "revises", "reason", "record_ids", "git_commit",
                                           "history_unavailable_reason"}, {"revises", "reason", "record_ids"})
         rows = {row["source_id"]: row for row in self.sources["sources"]}
+        if not isinstance(body["revises"], str):
+            raise KBError("value_invalid", f"change {index}: revises is one source ID, not {shown(body['revises'])}", change=index)
         old = rows.get(body["revises"])
         if old is None:
-            raise KBError("unknown_id", f"change {index}: no source {body['revises']!r}", change=index)
+            raise KBError("unknown_id", f"change {index}: no source {shown(body['revises'])}", change=index)
         if old.get("supersession") is not None or old.get("availability") is not None or old.get("locator", {}).get("type") != "file":
             raise KBError("value_invalid", f"change {index}: only the current version of a file source can be revised",
                           change=index)
         reason, record_ids = body["reason"], [self.rid(item, index) for item in body["record_ids"]] \
             if isinstance(body["record_ids"], list) else None
         if not isinstance(reason, str) or not reason.strip() or not record_ids \
-                or any(item not in self.known.by_id for item in record_ids):
+                or any(not isinstance(item, str) or item not in self.known.by_id for item in record_ids):
             raise KBError("value_invalid", f"change {index}: revising a source needs a reason and record_ids of the "
                           "records that explain the change", change=index)
         if ("git_commit" in body) == ("history_unavailable_reason" in body):

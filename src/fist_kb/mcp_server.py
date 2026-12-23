@@ -13,7 +13,7 @@ from pydantic import BeforeValidator
 
 from .api import KnowledgeBase
 from .runtime import verify_package
-from .setup import configure, status, read_binding
+from .setup import configure, moved_result, status, read_binding
 
 
 ABSENT = "\0"
@@ -74,7 +74,8 @@ def create_server(root: str | Path | None = None) -> FastMCP:
                      "memory_service_ready": checked.get("ok", False), "binding_mode": "fixed",
                      "kb_root": str(kb.root), "evidence_root": str(kb.root.parent),
                      "workflow_activation": "requires_operating_skill", "validation": checked,
-                     "next": "Load the operating skill and the orientation; a valid service does not establish workflow activation."}
+                     "next": "Load the operating skill and the orientation; a valid service does not establish workflow activation.",
+                     **({} if checked.get("ok", False) else moved_result(kb.root, checked))}
         else:
             if not project:
                 raise ValueError("Supply the current absolute project directory in project mode.")

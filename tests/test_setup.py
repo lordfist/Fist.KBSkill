@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from fist_kb.api import KnowledgeBase, LegacyKnowledgeBase
 from fist_kb.initialize import initialize
+from fist_kb.process import run_captured
 from fist_kb.setup import configure, status, read_binding
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -121,6 +122,31 @@ class SetupTests(unittest.TestCase):
         self.assertNotIn("replaced_selection_copy", configure(self.project, "existing", str(self.storage), replace=True,
                                                               allow_separate_store=True), "a usable selection needs none")
 
+    def test_a_copy_that_fails_stops_setup_before_anything_is_created(self):
+        config, home = self.project / ".fist-kb.json", self.project / ".fist-kb"
+        config.write_bytes(b"damaged")
+        old = legacy_kb(self.project, select=False)
+        outside = self.area / "outside"
+        outside.mkdir()
+
+        def link():
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(outside), str(home))
+            else:
+                home.symlink_to(outside, target_is_directory=True)
+
+        for occupy, release in ((lambda: home.write_bytes(b"a file"), home.unlink), (link, home.rmdir if os.name == "nt" else home.unlink)):
+            occupy()
+            for mode, options in (("create", {"folder": str(self.storage)}), ("migrate", {"folder": str(old), "by": "fixture"})):
+                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "could not be kept as a copy.*Nothing was created"):
+                    configure(self.project, mode, replace=True, allow_separate_store=True, **options)
+                self.assertEqual(config.read_bytes(), b"damaged")
+                self.assertEqual([*self.storage.iterdir(), *outside.iterdir()], [])
+                self.assertFalse((self.project / "KnowledgeBase.v08").exists())
+            release()
+        self.assertTrue(configure(self.project, "migrate", str(old), replace=True, by="fixture")["ready"])
+
     def test_replace_still_refuses_a_linked_or_oversized_selection(self):
         config = self.project / ".fist-kb.json"
         config.write_bytes(b" " * 16385)
@@ -149,7 +175,19 @@ class SetupTests(unittest.TestCase):
         self.assertEqual((refused["ok"], refused["code"], refused["bound_root"]),
                          (False, "kb_bound_elsewhere", str(self.project)))
         self.assertIn("owner must decide", refused["next"])
+        self.assertNotIn("another problem", refused["next"])
         self.assertEqual({path: path.read_bytes() for path in moved.rglob("*") if path.is_file()}, before)
+        # The same from status, for a selection that names such a KB, and with damage that its old place would not cure.
+        (moved / ".fist-kb.json").write_text(json.dumps({"format": 1, "project": str(moved), "kb": str(moved / "KnowledgeBase")}),
+                                             encoding="utf-8")
+        self.assertEqual((status(moved)["code"], status(moved)["bound_root"]), ("kb_bound_elsewhere", str(self.project)))
+        core = moved / "KnowledgeBase" / "core.json"
+        whole = core.read_bytes()
+        core.write_bytes(whole.replace(b'"pinned": []', b'"pinned": ["DEC-0009"]'))
+        self.assertRegex(status(moved)["next"], "owner must decide.* another problem.*pinned")
+        core.write_bytes(whole)
+        (core.parent / "records.jsonl").write_bytes(b"\n")
+        self.assertRegex(configure(moved, "existing", str(moved))["next"], "owner must decide.* another problem.*records.jsonl")
 
     def test_missing_target_can_be_replaced_explicitly(self):
         configure(self.project, "create", str(self.storage), allow_separate_store=True)
@@ -290,6 +328,23 @@ class SetupTests(unittest.TestCase):
         exclude.write_text("\n".join(lines) + "\n", encoding="utf-8")
         self.assertEqual(git("status", "--porcelain"), "", "the named lines are sufficient")
         self.assertNotIn("git_note", configure(self.project, "existing", str(store), allow_separate_store=True))
+
+    @unittest.skipUnless(shutil.which("git"), "needs Git")
+    def test_the_git_note_covers_every_state_file_but_no_shared_kb(self):
+        subprocess.run(["git", "-C", str(self.project), "init", "-q"], check=True)
+        (self.project / ".gitignore").write_text("*.json\n", encoding="utf-8")
+        elsewhere = {"GIT_DIR": str(self.area / "other.git"), "GIT_WORK_TREE": str(self.area)}
+        with patch.dict(os.environ, elsewhere), patch("fist_kb.git_privacy.run_captured", wraps=run_captured) as calls:
+            result = configure(self.project, "create", str(self.project))
+        self.assertEqual([entry["lines"] for entry in result["git_note"]["add"]], [["/KnowledgeBase/"]],
+                         "records.jsonl and journal.jsonl are not ignored")
+        self.assertEqual(calls.call_count, 4, "one call for each location, whatever the number of files")
+        (self.project / ".gitignore").unlink()
+        receipt = self.project / ".fist-kb" / "install.json"
+        receipt.parent.mkdir()
+        receipt.write_text(json.dumps({"format": 2, "options": {"share_kb": True}}), encoding="utf-8")
+        shared = configure(self.project, "existing", str(self.project))
+        self.assertEqual([entry["lines"] for entry in shared["git_note"]["add"]], [["/.fist-kb.json"]])
 
     def test_doubts_about_git_never_disturb_setup(self):
         (self.project / ".git").mkdir()  # Looks like a repository, but is none.

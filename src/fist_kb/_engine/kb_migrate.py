@@ -14,11 +14,12 @@ import collections
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from . import kb_store as store
 from .kb_store import KINDS, utc_now, utf8_len
 
+NOTE_LABEL = "imported note: "
 NOTE_ARRAYS = {"resolution_notes", "notes", "history_notes", "correction_notes", "progress_notes"}
 HISTORY_NAMES = {"history", "historical_notes", "previous_versions", "audit_trail", "predecessor_statements"}
 HISTORY_RE = re.compile(r"(?:pre|before)_.+_(?:statement|resolution|fields|r[0-9]+)")
@@ -60,6 +61,19 @@ def origin_type(value: Any) -> str:
 def topic_name(tag: str) -> str:
     name = re.sub(r"[^a-z0-9_.-]+", "_", tag.casefold()).strip("_.-")[:store.LIMITS["topic_name"]]
     return name or "untitled"
+
+
+def route_names(topics: Iterable[str]) -> dict[str, str]:
+    """A name of its own for every old route, so that none takes the place and order of another. A route whose name
+    v08 allows keeps it; of the others that become the same name, the later ones get a number."""
+    names: dict[str, str] = {}
+    for topic in sorted(topics, key=lambda item: topic_name(item) != item):
+        name, number = topic_name(topic), 1
+        while name in names.values():
+            number += 1
+            name = f"{topic_name(topic)[:store.LIMITS['topic_name'] - len(str(number)) - 1]}_{number}"
+        names[topic] = name
+    return names
 
 
 def clipped(text: str, limit: int) -> str:
@@ -161,9 +175,11 @@ class Migration:
             elif key in NOTE_ARRAYS and isinstance(value, list):
                 numbers = []
                 for item in value:
+                    # A note that itself starts with the label is kept as JSON too, so that it reads back as it was.
                     plain = isinstance(item, dict) and set(item) == {"note", "observed_at"} and \
-                        isinstance(item["note"], str) and item["note"].strip() and isinstance(item["observed_at"], str)
-                    text = item["note"] if plain else "imported note: " + json.dumps(item, ensure_ascii=False)
+                        isinstance(item["note"], str) and item["note"].strip() and isinstance(item["observed_at"], str) \
+                        and not item["note"].startswith(NOTE_LABEL)
+                    text = item["note"] if plain else NOTE_LABEL + json.dumps(item, ensure_ascii=False)
                     numbers.append(self.entry("log", rid, item["observed_at"] if plain else when, text=text))
                     self.report["note_entries"] += 1
                 self.mapping[rid][key] = ("notes", numbers)
@@ -241,8 +257,10 @@ class Migration:
         owner = str(experiment.get("owner") or "")
         navigation: dict[str, Any] = {}
         routes: dict[str, Any] = {}
-        for topic, route in (old_core.get("routes") or {}).items():
-            name = topic_name(topic)
+        old_routes = old_core.get("routes") or {}
+        names = route_names(old_routes)
+        for topic, route in old_routes.items():
+            name = names[topic]
             ids = [rid for rid in (route.get("record_ids", []) if isinstance(route, dict) else []) if rid in by_id]
             for rid in ids:
                 by_id[rid]["topics"] = list(dict.fromkeys([*by_id[rid].get("topics", []), name]))
@@ -258,7 +276,7 @@ class Migration:
         if len(routes) > store.CORE_LIMITS["routes"]:
             navigation["routes_without_core_entry"] = list(routes)[store.CORE_LIMITS["routes"]:]
             routes = dict(list(routes.items())[:store.CORE_LIMITS["routes"]])
-        old_pins = [rid for rid in old_core.get("pinned_record_ids", []) if rid in by_id]
+        old_pins = list(dict.fromkeys(rid for rid in old_core.get("pinned_record_ids", []) if rid in by_id))
         pinned = old_pins[:store.CORE_LIMITS["pinned"]]
         if len(old_pins) > len(pinned):
             navigation["pins_dropped"] = old_pins[len(pinned):]
@@ -359,8 +377,8 @@ class Migration:
             rebuilt = []
             for number in spec[1]:
                 entry = logs[number]
-                if entry["text"].startswith("imported note: "):
-                    rebuilt.append(json.loads(entry["text"][len("imported note: "):]))
+                if entry["text"].startswith(NOTE_LABEL):
+                    rebuilt.append(json.loads(entry["text"][len(NOTE_LABEL):]))
                 else:
                     rebuilt.append({"note": entry["text"], "observed_at": entry["at"]})
             return rebuilt
